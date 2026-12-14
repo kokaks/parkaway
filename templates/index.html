@@ -1,6 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<script>
+  // Inside the parkaway iOS app the native bridge exists before the page runs: load the native helpers (background
+  // location, notifications) synchronously, so they replace navigator.geolocation before anything asks for a fix.
+  if (window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()) {
+    document.write('<script src="/static/native.js"><\/script>');
+  }
+</script>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content"><meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -1179,6 +1186,27 @@
   .nav-app-name { flex: 1; min-width: 0; }
   .nav-last { font-size: 12px; font-weight: 600; color: var(--apricot); }
 
+  /* "Did you park there?" after a drive handed to a maps app */
+  #parkq-scrim { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 961; opacity: 0; pointer-events: none; transition: opacity .5s var(--ease-close); }
+  #parkq-scrim.open { opacity: 1; pointer-events: auto; transition: opacity .3s; }
+  #parkq-sheet {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 971;
+    background: var(--basalt-900); border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
+    padding: 6px 18px calc(var(--safe-bottom) + 16px);
+    transform: translateY(105%); transition: transform .5s var(--ease-close);
+  }
+  #parkq-sheet.open { transform: none; transition: transform .42s var(--ease-open); }
+  #parkq-sheet .layers-title { padding-left: 0; padding-right: 0; }
+  .parkq-spot { display: flex; align-items: center; gap: 12px; margin: 4px 0 16px; padding: 12px 14px; border-radius: 16px; background: var(--basalt-950); }
+  .parkq-spot .nav-app-ico { width: 36px; height: 36px; }
+  .parkq-name { font-weight: 600; color: var(--ui-text); font-size: 16px; }
+  .parkq-sub { font-size: 13px; color: var(--fog); margin-top: 2px; }
+  .parkq-btn { display: block; width: 100%; border: none; border-radius: 14px; padding: 14px 16px; margin-top: 10px; font-family: inherit; font-size: 16px; font-weight: 600; line-height: 1.2; cursor: pointer; }
+  .parkq-yes { background: var(--apricot); color: #1b1d24; }
+  .parkq-no { background: rgba(255,255,255,.07); color: var(--ui-text); }
+  .parkq-later { background: none; color: var(--fog); font-weight: 500; padding: 10px; }
+  @media (min-width: 900px) { #parkq-sheet { left: 14px; right: auto; width: 420px; bottom: 14px; border-radius: 24px; padding-bottom: 16px; } }
+
   /* ================= Menu: the quiet Yandex link ================= */
   .menu-quiet { display: block; width: 100%; padding: 11px 18px; border: none; background: none; text-align: left; cursor: pointer; font-size: 12.5px; color: var(--fog); opacity: .5; }
   .menu-quiet:hover { opacity: .9; }
@@ -1372,6 +1400,20 @@
     <div class="layers-title">Navigate with</div>
     <p class="steps-sub" id="nav-sub"></p>
     <div id="nav-apps"></div>
+  </div>
+
+  <!-- ============ After a drive handed to a maps app: "Did you park there?" ============ -->
+  <div id="parkq-scrim" onclick="answerParkQuestion('later')"></div>
+  <div id="parkq-sheet" role="dialog" aria-labelledby="parkq-title">
+    <div onclick="answerParkQuestion('later')" style="display:flex; justify-content:center; padding:9px 0 8px; cursor:pointer;"><div class="handle-bar"></div></div>
+    <div class="layers-title" id="parkq-title">Did you park there?</div>
+    <div class="parkq-spot">
+      <span class="nav-app-ico"><span class="ico" style="--icon:var(--i-locate)"></span></span>
+      <div><div class="parkq-name" id="parkq-name">Your parking spot</div><div class="parkq-sub">The spot you picked before your drive</div></div>
+    </div>
+    <button type="button" class="parkq-btn parkq-yes press" onclick="answerParkQuestion('here')">Yes, I parked there</button>
+    <button type="button" class="parkq-btn parkq-no press" onclick="answerParkQuestion('elsewhere')">No, somewhere else</button>
+    <button type="button" class="parkq-btn parkq-later press" onclick="answerParkQuestion('later')">Not yet, still driving</button>
   </div>
 
   <!-- ============ Bottom sheet. Modes: home / search / dest / traffic (setSheetMode in the script) ============ -->
@@ -2335,6 +2377,26 @@ let batteryInfo = null;
 let wakeLockSentinel = null;
 let toastTimer = null;
 let lastParked = null;         // { log_id, undo_token } for the Undo button
+let lastTripTickAt = 0;
+
+// A drive handed to a maps app with "Let's go". The server is told at once (/api/trip/start), so the drive is known
+// even if parkaway is closed the whole way; when the app is opened again it asks "Did you park there?".
+const PENDING_TRIP_KEY = 'parkaway.pendingTrip';
+const ASK_AFTER_MS = 2 * 60 * 1000;            // reopened sooner than this after "Let's go": probably still on the way
+const PENDING_MAX_MS = 12 * 60 * 60 * 1000;
+const SNOOZE_MS = 10 * 60 * 1000;
+let pendingTrip = null;        // { id, spot:{lat,lon,name}, dest:{lat,lon}|null, startedAt, snoozeUntil, arrived, notified }
+try { pendingTrip = JSON.parse(localStorage.getItem(PENDING_TRIP_KEY) || 'null'); } catch (e) { pendingTrip = null; }
+if (pendingTrip && !(pendingTrip.id && pendingTrip.spot && pendingTrip.startedAt)) pendingTrip = null;
+let parkqOpen = false;
+const nativeApp = () => window.ParkawayNative || null;   // set by /static/native.js inside the iOS app only
+
+function savePendingTrip() {
+  try {
+    if (pendingTrip) localStorage.setItem(PENDING_TRIP_KEY, JSON.stringify(pendingTrip));
+    else localStorage.removeItem(PENDING_TRIP_KEY);
+  } catch (e) {}
+}
 
 function haversineMeters(lat1, lon1, lat2, lon2) {
   const R = 6371000;
@@ -2371,6 +2433,7 @@ function recordFix(pos) {
 
 function shouldTrack() {
   if (!autoParkEnabled || !lastFix) return false;
+  if (pendingTrip) return !pendingTrip.arrived;   // a handed-off drive: report until it reaches the spot
   const drivingRecently = Date.now() - lastVehicleAt < TRACK_AFTER_DRIVE_MS;
   return drivingRecently || (!!currentDest && !needDriveToResume);
 }
@@ -2391,7 +2454,10 @@ async function tripTick() {
     dest_lon: currentDest ? currentDest.lon : null
   };
 
+  if (pendingTrip) { body.dest_lat = pendingTrip.spot.lat; body.dest_lon = pendingTrip.spot.lon; }
+
   tripPingInFlight = true;
+  lastTripTickAt = Date.now();
   try {
     const r = await fetch('/api/trip/ping', {
       method: 'POST',
@@ -2412,6 +2478,18 @@ async function tripTick() {
 function handleTripResponse(data) {
   setTripPill(data.state);
   if (data.keep_tracking === false) tripBackoffUntil = Date.now() + 5 * 60 * 1000;
+  // A handed-off drive is settled by the question, not by the "Parked" toast
+  if (pendingTrip && tripId === pendingTrip.id) {
+    const h = data.handoff || {};
+    if (data.parked || h.arrived || data.state === 'parked') {
+      pendingTrip.arrived = true;
+      savePendingTrip();
+      setTripPill(null);
+      if (document.hidden) notifyArrived();
+      else checkPendingTrip('arrived');
+    }
+    return;
+  }
   if (data.parked) {
     onAutoParked(data.parked);
     resetTrip();
@@ -2468,6 +2546,121 @@ async function undoAutoParked() {
   }
 }
 
+// ---- "Let's go" hand-off and "Did you park there?" ---------------------------------
+function handoffStartBody(pt) {
+  return {
+    trip_id: pt.id, spot_lat: pt.spot.lat, spot_lon: pt.spot.lon, spot_name: pt.spot.name || null,
+    dest_lat: pt.dest ? pt.dest.lat : null, dest_lon: pt.dest ? pt.dest.lon : null,
+    lat: (typeof userLat === 'number') ? userLat : null, lon: (typeof userLon === 'number') ? userLon : null
+  };
+}
+
+function postJson(url, body, keepalive) {
+  return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+                      cache: 'no-store', keepalive: !!keepalive });
+}
+
+// Called the moment a maps app is picked: the initial "driving has started" signal. keepalive lets the request finish
+// even though the page is about to be backgrounded.
+function startHandoff(spot) {
+  if (!autoParkEnabled || !spot) return;
+  pendingTrip = {
+    id: newTripId(),
+    spot: { lat: spot.lat, lon: spot.lon, name: spot.name || '' },
+    dest: currentDest ? { lat: currentDest.lat, lon: currentDest.lon } : null,
+    startedAt: Date.now(), snoozeUntil: 0, arrived: false, notified: false
+  };
+  savePendingTrip();
+  tripId = pendingTrip.id;
+  needDriveToResume = false;
+  tripBackoffUntil = 0;
+  try { postJson('/api/trip/start', handoffStartBody(pendingTrip), true).catch(() => {}); } catch (e) {}
+  const n = nativeApp(); if (n) n.startDrive();          // iOS app: keep reporting location in the background
+  gaEvent('trip_handoff', {});
+}
+
+function clearPendingTrip() {
+  pendingTrip = null;
+  savePendingTrip();
+  resetTrip();
+  const n = nativeApp(); if (n) n.endDrive();
+}
+
+// iOS app only: a local notification when the car reaches the spot while another app is in front.
+function notifyArrived() {
+  const n = nativeApp();
+  if (!n || !pendingTrip || pendingTrip.notified) return;
+  pendingTrip.notified = true;
+  savePendingTrip();
+  const name = pendingTrip.spot.name;
+  n.notify(name ? `Did you park at ${name}?` : 'Did you park at your spot?', 'Tap to answer. It makes parking estimates better for everyone.');
+}
+
+// On launch, on every return to the app, and when a ping says the car arrived.
+async function checkPendingTrip(reason) {
+  if (!pendingTrip || parkqOpen || document.hidden) return;
+  const pt = pendingTrip;
+  const age = Date.now() - pt.startedAt;
+  if (age > PENDING_MAX_MS) { clearPendingTrip(); return; }
+  if (Date.now() < (pt.snoozeUntil || 0)) return;
+  // moving at driving speed right now: they are still on the way, don't interrupt
+  if (lastFix && Date.now() - lastFix.ts < 15000 && lastFix.speed !== null && lastFix.speed >= VEHICLE_SPEED_MS) return;
+
+  let ask = pt.arrived || age >= ASK_AFTER_MS;
+  try {
+    const r = await fetch(`/api/trip/handoff?trip_id=${encodeURIComponent(pt.id)}`, { cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json();
+      if (j.state === 'confirmed' || j.state === 'declined' || j.state === 'expired') { if (pendingTrip === pt) clearPendingTrip(); return; }
+      if (j.state !== 'unknown') ask = !!j.ask;      // unknown: the start signal never arrived, so decide here
+    }
+  } catch (e) { /* offline or server asleep: decide here */ }
+  if (ask && pendingTrip === pt && !parkqOpen && !document.hidden) showParkQuestion(reason);
+}
+
+function showParkQuestion(reason) {
+  if (!pendingTrip) return;
+  parkqOpen = true;
+  $id('parkq-name').textContent = pendingTrip.spot.name || 'The spot you picked';
+  $id('parkq-scrim').classList.add('open');
+  $id('parkq-sheet').classList.add('open');
+  gaEvent('park_question', { reason: reason || 'resume' });
+}
+
+function closeParkQuestion() {
+  parkqOpen = false;
+  $id('parkq-scrim').classList.remove('open');
+  $id('parkq-sheet').classList.remove('open');
+}
+
+async function answerParkQuestion(answer) {
+  if (!parkqOpen) return;
+  closeParkQuestion();
+  const pt = pendingTrip;
+  if (!pt) return;
+  gaEvent('park_answer', { answer });
+  if (answer === 'later') {
+    pt.snoozeUntil = Date.now() + SNOOZE_MS;
+    savePendingTrip();
+    showSnack('OK. We’ll ask again when you’re back.', 3500);
+    return;
+  }
+  clearPendingTrip();
+  const send = () => postJson('/api/trip/confirm', { trip_id: pt.id, answer: answer });
+  try {
+    let r = await send();
+    if (r.status === 404) {                           // the start signal was lost (offline at the time): send it now
+      await postJson('/api/trip/start', handoffStartBody(pt));
+      r = await send();
+    }
+    const j = r.ok ? await r.json() : null;
+    if (answer === 'here') showSnack(j && j.saved ? 'Saved. Thanks, that makes the estimates better for everyone.' : 'Couldn’t save that right now.', 4200);
+    else showSnack('Got it. That spot won’t be counted.', 3500);
+  } catch (e) {
+    showSnack('Couldn’t save that right now.', 3500);
+  }
+}
+
 // Keep the screen on while driving so the browser keeps delivering GPS fixes.
 async function acquireWakeLock() {
   if (!autoParkEnabled || wakeLockSentinel || !('wakeLock' in navigator)) return;
@@ -2491,7 +2684,10 @@ function toggleAutoPark() {
   try { localStorage.setItem(AUTO_PARK_PREF_KEY, autoParkEnabled ? 'on' : 'off'); } catch (e) {}
   renderAutoParkState();
   gaEvent('auto_parking_toggle', { enabled: autoParkEnabled ? 1 : 0 });
-  if (!autoParkEnabled) { tripId = null; releaseWakeLock(); setTripPill(null); }
+  if (!autoParkEnabled) {
+    tripId = null; releaseWakeLock(); setTripPill(null);
+    if (pendingTrip) { pendingTrip = null; savePendingTrip(); const n = nativeApp(); if (n) n.endDrive(); }
+  }
 }
 
 function initAutoParking() {
@@ -2506,7 +2702,18 @@ function initAutoParking() {
     if (document.hidden) return;
     tripTick();
     if (Date.now() - lastVehicleAt < TRACK_AFTER_DRIVE_MS) acquireWakeLock();
+    setTimeout(() => checkPendingTrip('resume'), 1200);
   });
+  // iOS app: location keeps arriving in the background, where timers are throttled, so report from each fix.
+  window.addEventListener('parkaway:nativefix', () => {
+    if (document.hidden && Date.now() - lastTripTickAt >= PING_INTERVAL_MS) tripTick();
+  });
+  if (pendingTrip) {                                  // reopened (or relaunched) after "Let's go"
+    tripId = pendingTrip.id;
+    needDriveToResume = false;
+    const n = nativeApp(); if (n && !pendingTrip.arrived) n.startDrive();
+    setTimeout(() => checkPendingTrip('launch'), 2500);
+  }
 }
 document.addEventListener('DOMContentLoaded', initAutoParking);
 
@@ -2809,6 +3016,12 @@ function onLocationError(err, source) {
 function warnBlocked(source) {
   if (Date.now() - locWarnAt < 1500) return;
   locWarnAt = Date.now();
+  const n = nativeApp();
+  if (n) {                                          // iOS app: Settings › parkaway › Location is one tap away
+    showSnack('Location is off for parkaway. Opening Settings…', 3000);
+    setTimeout(() => n.openSettings(), 900);
+    return;
+  }
   showSnack(source === 'retry' ? 'Location still looks blocked. Check the switch and try again.' : 'Location is blocked for this app. Here’s how to turn it on.', 5000);
   if (!document.getElementById('loc-steps').classList.contains('open')) showLocSteps();
 }
@@ -4294,11 +4507,14 @@ function startNav() {
   $id('nav-scrim').classList.add('open');
   $id('nav-sheet').classList.add('open');
   gaEvent('lets_go', { rank: selectedRec + 1 });
+  // iOS app: ask for notification permission now, while parkaway is still on screen (not as it switches away)
+  const n = nativeApp(); if (n && autoParkEnabled) n.prepareDrive();
 }
 
 function closeNavSheet() {
   $id('nav-scrim').classList.remove('open');
   $id('nav-sheet').classList.remove('open');
+  const n = nativeApp(); if (n && !pendingTrip) n.endDrive();     // closed without picking an app
 }
 
 function openExternalUrl(url, isScheme) {
@@ -4314,6 +4530,7 @@ function launchNav(key) {
   const from = (userLat != null && userLon != null && locProblem !== 'denied') ? { lat: userLat, lon: userLon } : null;
   lsSet('parkaway.navApp', key);
   gaEvent('nav_launch', { app: key });
+  startHandoff(navSpot);                            // tell the server the drive has begun, before leaving
   openExternalUrl(app.url(navSpot, from), !!app.scheme);
   closeNavSheet();
   setTimeout(finishNav, 350);
@@ -4677,3 +4894,4 @@ document.addEventListener('keydown', (e) => {
 </script>
 </body>
 </html>
+

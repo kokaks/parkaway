@@ -430,6 +430,26 @@ class TripSession(db.Model):
     announced = db.Column(db.Boolean, default=False)          # client has been told about the parking event
 
 
+class NavHandoff(db.Model):
+    """A drive handed to a maps app with "Let's go": the parking spot the user picked, so the app can
+    ask "Did you park there?" when it is opened again, even if it was closed for the whole drive.
+    Keyed by the same random id as the trip; deleted within a day."""
+    __tablename__ = 'nav_handoffs'
+
+    id = db.Column(db.String(64), primary_key=True)
+    created_at = db.Column(db.Float, nullable=False)
+    updated_at = db.Column(db.Float, nullable=False, index=True)
+    state = db.Column(db.String(16), nullable=False, default='active', index=True)  # active|arrived|confirmed|declined
+    spot_lat = db.Column(db.Float, nullable=False)
+    spot_lon = db.Column(db.Float, nullable=False)
+    spot_name = db.Column(db.String(128), nullable=True)
+    dest_lat = db.Column(db.Float, nullable=True)
+    dest_lon = db.Column(db.Float, nullable=True)
+    arrived_ts = db.Column(db.Float, nullable=True)    # first slow sample within ARRIVE_M of the spot
+    answer = db.Column(db.String(16), nullable=True)   # here | elsewhere
+    log_id = db.Column(db.Integer, nullable=True)      # MLFeedback row the answer confirmed or created
+
+
 class ParkingDetection(db.Model):
     """How an MLFeedback row came to exist automatically (kept apart so ml_feedback keeps its schema)."""
     __tablename__ = 'parking_detections'
@@ -2963,6 +2983,11 @@ TRIP_CFG = {
     "DISCARD_AFTER_S": 1200.0,      # silent mid-drive and not near anything: drop it
     "KEEP_FINISHED_S": 3600.0,
     "KEEP_ANY_S": 86400.0,
+    # "Let's go" hand-offs: the drive continues in another maps app, so parkaway may be closed throughout
+    "HANDOFF_ARRIVE_M": 150.0,      # a slow sample this close to the chosen spot = arrived
+    "HANDOFF_ASK_AFTER_S": 120.0,   # reopened at least this long after "Let's go": ask "Did you park there?"
+    "HANDOFF_MAX_AGE_S": 43200.0,   # 12 h: too old to ask about
+    "SAME_SPOT_M": 150.0,           # a detected parking event this close to the chosen spot is "there"
 }
 _TRIP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _last_trip_sweep = 0.0
@@ -3141,6 +3166,7 @@ def _sweep_trips(now):
             TripSession.state.in_(("tracking", "parked", "discarded")),
             TripSession.updated_at < now - TRIP_CFG["KEEP_FINISHED_S"]).delete(synchronize_session=False)
         TripSession.query.filter(TripSession.updated_at < now - TRIP_CFG["KEEP_ANY_S"]).delete(synchronize_session=False)
+        NavHandoff.query.filter(NavHandoff.updated_at < now - TRIP_CFG["KEEP_ANY_S"]).delete(synchronize_session=False)
         db.session.commit()
     except Exception as exc:
         db.session.rollback()
@@ -3211,12 +3237,213 @@ def api_trip_ping():
                 parked = _finalize_trip(trip, concl)
                 trip.announced = True
 
+        handoff = _handoff_after_ping(trip, lat, lon, speed, now)
         db.session.commit()
-        return jsonify({"state": trip.state, "keep_tracking": True, "parked": parked})
+        return jsonify({"state": trip.state, "keep_tracking": True, "parked": parked, "handoff": handoff})
     except Exception as exc:
         db.session.rollback()
         print(f"[trip] ping failed ({exc})")
         return jsonify({"error": "Could not process location update.", "state": "error", "keep_tracking": True}), 500
+
+
+# --------------------------------------------------------------------------
+# "Let's go" hand-offs: ask "Did you park there?" when the app is reopened
+# --------------------------------------------------------------------------
+# "Let's go" opens another maps app, and a web page (or a closed native app)
+# then stops sending location. So the moment the user picks an app, the client
+# sends /api/trip/start with the spot they chose: the drive is known to have
+# begun even if no ping ever follows. Pings that do arrive (the native app
+# keeps sending them in the background) mark the hand-off "arrived" once the
+# car is slow near the spot. When the app is opened again, /api/trip/handoff
+# says whether to ask, and /api/trip/confirm records the answer: "yes" saves
+# (or confirms) a parking event at the chosen spot, "somewhere else" removes
+# any event that was guessed at that spot. Only the spot is ever stored.
+def _handoff_age(h, now):
+    return now - (h.created_at or now)
+
+
+def _handoff_detection(trip):
+    """The automatic parking event for this trip, if one was written and not undone."""
+    if trip is None or trip.log_id is None:
+        return None
+    det = ParkingDetection.query.filter_by(ml_feedback_id=trip.log_id).first()
+    if det is None or det.undone:
+        return None
+    return det
+
+
+def _handoff_should_ask(h, trip, now):
+    c = TRIP_CFG
+    if h.state not in ("active", "arrived") or _handoff_age(h, now) > c["HANDOFF_MAX_AGE_S"]:
+        return False
+    if h.state == "arrived" or (trip is not None and trip.state == "parked"):
+        return True
+    if trip is not None and trip.state == "driving" and trip.updated_at and now - trip.updated_at < 60:
+        return False                       # still moving at vehicle speed a moment ago
+    return _handoff_age(h, now) >= c["HANDOFF_ASK_AFTER_S"]
+
+
+def _handoff_after_ping(trip, lat, lon, speed, now):
+    """Called from /api/trip/ping (inside its transaction). Returns what the client needs, or None."""
+    h = NavHandoff.query.get(trip.id)
+    if h is None:
+        return None
+    if h.state == "active":
+        slow = speed is None or speed < TRIP_CFG["VEHICLE_SPEED_MS"]
+        if trip.state == "parked" or (slow and haversine_m(lat, lon, h.spot_lat, h.spot_lon) <= TRIP_CFG["HANDOFF_ARRIVE_M"]):
+            h.state, h.arrived_ts = "arrived", now
+        h.updated_at = now
+    return {"state": h.state, "arrived": h.state == "arrived", "ask": _handoff_should_ask(h, trip, now)}
+
+
+def _undo_detection(det):
+    entry = MLFeedback.query.get(det.ml_feedback_id)
+    if entry is not None:
+        db.session.delete(entry)
+    det.undone = True
+
+
+@app.route("/api/trip/start", methods=["POST"])
+def api_trip_start():
+    """The user tapped a maps app after "Let's go": a drive to this spot has begun."""
+    if not _check_rate_limit(f"tripstart:{_client_ip()}", max_requests=10, window_seconds=60):
+        return jsonify({"error": "Too many requests."}), 429
+    data = request.get_json(silent=True, force=True) or {}
+    trip_id = str(data.get("trip_id", ""))
+    spot_lat, spot_lon = _opt_float(data.get("spot_lat")), _opt_float(data.get("spot_lon"))
+    if not _TRIP_ID_RE.match(trip_id) or spot_lat is None or spot_lon is None:
+        return jsonify({"error": "trip_id, spot_lat and spot_lon are required."}), 400
+    if not _in_service_area(spot_lat, spot_lon):
+        return jsonify({"state": "out_of_area"})
+    dest_lat, dest_lon = _opt_float(data.get("dest_lat")), _opt_float(data.get("dest_lon"))
+    if dest_lat is None or dest_lon is None or not _in_service_area(dest_lat, dest_lon):
+        dest_lat, dest_lon = spot_lat, spot_lon
+    spot_name = str(data.get("spot_name") or "")[:128] or None
+    lat, lon = _opt_float(data.get("lat")), _opt_float(data.get("lon"))
+
+    now = time.time()
+    try:
+        _sweep_trips(now)
+        h = NavHandoff.query.get(trip_id)
+        if h is None:
+            h = NavHandoff(id=trip_id, created_at=now)
+            db.session.add(h)
+        h.updated_at, h.state = now, "active"
+        h.spot_lat, h.spot_lon, h.spot_name = spot_lat, spot_lon, spot_name
+        h.dest_lat, h.dest_lon = dest_lat, dest_lon
+        h.arrived_ts = h.answer = h.log_id = None
+
+        # The trip itself: its destination is the chosen spot, so automatic detection treats a stop there as "arrived".
+        trip = TripSession.query.filter_by(id=trip_id).with_for_update().first()
+        if trip is None:
+            trip = TripSession(id=trip_id, created_at=now, updated_at=now, state="tracking",
+                               drive_seconds=0.0, drive_distance_m=0.0, max_speed=0.0, announced=False)
+            db.session.add(trip)
+        trip.dest_lat, trip.dest_lon = spot_lat, spot_lon
+        trip.updated_at = now
+        if lat is not None and lon is not None and _in_service_area(lat, lon) and trip.last_lat is None:
+            trip.last_lat, trip.last_lon, trip.last_ts, trip.last_speed = lat, lon, now, 0.0
+        db.session.commit()
+        return jsonify({"state": "active", "ask_after_s": TRIP_CFG["HANDOFF_ASK_AFTER_S"]})
+    except Exception as exc:
+        db.session.rollback()
+        print(f"[trip] start failed ({exc})")
+        return jsonify({"error": "Could not start the trip."}), 500
+
+
+@app.route("/api/trip/handoff")
+def api_trip_handoff():
+    """App reopened after "Let's go": should it ask "Did you park there?"""
+    if not _check_rate_limit(f"triphandoff:{_client_ip()}", max_requests=30, window_seconds=60):
+        return jsonify({"error": "Too many requests."}), 429
+    trip_id = str(request.args.get("trip_id", ""))
+    if not _TRIP_ID_RE.match(trip_id):
+        return jsonify({"error": "trip_id is required."}), 400
+    now = time.time()
+    try:
+        _sweep_trips(now)          # settles drives whose pings stopped, so a detected stop is included below
+        h = NavHandoff.query.get(trip_id)
+        if h is None:
+            return jsonify({"state": "unknown", "ask": False})
+        trip = TripSession.query.get(trip_id)
+        if trip is not None and trip.state in ("driving", "stopped"):
+            concl = _silence_conclusion(trip, now)
+            if concl:
+                _finalize_trip(trip, concl)
+                db.session.commit()
+        det = _handoff_detection(trip)
+        parked = None
+        if det is not None and trip.drive_lat is not None:
+            parked = {"segment_name": det.segment_name,
+                      "near_spot": haversine_m(trip.drive_lat, trip.drive_lon, h.spot_lat, h.spot_lon) <= TRIP_CFG["SAME_SPOT_M"]}
+        if h.state in ("active", "arrived") and _handoff_age(h, now) > TRIP_CFG["HANDOFF_MAX_AGE_S"]:
+            return jsonify({"state": "expired", "ask": False})
+        return jsonify({"state": h.state, "ask": _handoff_should_ask(h, trip, now),
+                        "spot_name": h.spot_name, "age_s": round(_handoff_age(h, now)), "parked": parked})
+    except Exception as exc:
+        db.session.rollback()
+        print(f"[trip] handoff status failed ({exc})")
+        return jsonify({"error": "Could not read the trip."}), 500
+
+
+@app.route("/api/trip/confirm", methods=["POST"])
+def api_trip_confirm():
+    """The answer to "Did you park there?": here | elsewhere | later."""
+    if not _check_rate_limit(f"tripconfirm:{_client_ip()}", max_requests=10, window_seconds=60):
+        return jsonify({"error": "Too many requests."}), 429
+    data = request.get_json(silent=True, force=True) or {}
+    trip_id = str(data.get("trip_id", ""))
+    answer = str(data.get("answer", ""))
+    if not _TRIP_ID_RE.match(trip_id) or answer not in ("here", "elsewhere", "later"):
+        return jsonify({"error": "trip_id and answer (here, elsewhere or later) are required."}), 400
+    now = time.time()
+    try:
+        h = NavHandoff.query.filter_by(id=trip_id).with_for_update().first()
+        if h is None:
+            return jsonify({"error": "Unknown trip."}), 404
+        if answer == "later" or h.state in ("confirmed", "declined"):
+            return jsonify({"status": "ok", "state": h.state, "saved": h.state == "confirmed"})
+
+        trip = TripSession.query.filter_by(id=trip_id).with_for_update().first()
+        det = _handoff_detection(trip)
+        near = (det is not None and trip.drive_lat is not None and
+                haversine_m(trip.drive_lat, trip.drive_lon, h.spot_lat, h.spot_lon) <= TRIP_CFG["SAME_SPOT_M"])
+        saved_name = None
+        if answer == "here":
+            if det is not None and near:
+                det.source, det.confidence = "auto_confirmed", 1.0
+                h.log_id, saved_name = det.ml_feedback_id, det.segment_name
+            else:
+                if det is not None:
+                    _undo_detection(det)         # it guessed a different place: the user knows better
+                when = h.arrived_ts or now
+                entry, info = _log_parking_event(h.spot_lat, h.spot_lon, h.dest_lat, h.dest_lon, when)
+                new_det = ParkingDetection(
+                    ml_feedback_id=entry.id, source="user_confirmed", confidence=1.0,
+                    dwell_seconds=None,
+                    drive_seconds=round(trip.drive_seconds or 0.0, 1) if trip else None,
+                    drive_distance_m=round(trip.drive_distance_m or 0.0, 1) if trip else None,
+                    near_destination=True, charger_unplugged=False,
+                    segment_name=(info["matched_segment_name"] or "")[:128] or None,
+                    undo_token=secrets.token_urlsafe(16))
+                db.session.add(new_det)
+                h.log_id, saved_name = entry.id, new_det.segment_name
+            if trip is not None:
+                trip.state, trip.log_id, trip.announced = "parked", h.log_id, True
+            h.state = "confirmed"
+        else:  # elsewhere
+            if det is not None and near:
+                _undo_detection(det)             # the guess was the chosen spot, and they did not park there
+            if trip is not None and trip.state != "parked":
+                trip.state = "discarded"
+            h.state = "declined"
+        h.answer, h.updated_at = answer, now
+        db.session.commit()
+        return jsonify({"status": "ok", "state": h.state, "saved": h.state == "confirmed", "segment_name": saved_name})
+    except Exception as exc:
+        db.session.rollback()
+        print(f"[trip] confirm failed ({exc})")
+        return jsonify({"error": "Could not save the answer."}), 500
 
 
 @app.route("/api/trip/undo", methods=["POST"])

@@ -2241,10 +2241,10 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 @app.route("/")
 def index():
-    try:
-        _places_state()
-    except Exception:
-        pass
+    # load (and index) the place directory in the background, so the first search is instant and the page is not held up
+    if not _PLACES_MEM["items"] and not _PLACES_MEM.get("warming"):
+        _PLACES_MEM["warming"] = True
+        _run_in_background(_places_state)
     return render_template(
         "index.html",
         center_lat=MAP_CENTER[0],
@@ -2938,6 +2938,7 @@ def _log_parking_event(user_lat, user_lon, dest_lat, dest_lon, when_ts):
         "matched_segment_id": matched_seg_id,
         "matched_segment_name": matched_seg_name,
         "matched_parking_type": matched_parking_type,
+        "matched_distance_m": round(min_distance_m, 1) if closest_segment else None,
         "parked_at_recommended_spot": parked_at_recommended,
         "recommended_rank_matched": recommended_rank_matched,
         "distance_to_nearest_recommendation_m": distance_to_nearest_recommendation_m,
@@ -3162,9 +3163,12 @@ def _sweep_trips(now):
             concl = _silence_conclusion(t, now)
             if concl:
                 _finalize_trip(t, concl)
+        # a trip whose "Did you park there?" is still unanswered is kept (up to KEEP_ANY_S): the answer needs it
+        open_handoffs = db.session.query(NavHandoff.id).filter(NavHandoff.state.in_(("active", "arrived")))
         TripSession.query.filter(
             TripSession.state.in_(("tracking", "parked", "discarded")),
-            TripSession.updated_at < now - TRIP_CFG["KEEP_FINISHED_S"]).delete(synchronize_session=False)
+            TripSession.updated_at < now - TRIP_CFG["KEEP_FINISHED_S"],
+            ~TripSession.id.in_(open_handoffs)).delete(synchronize_session=False)
         TripSession.query.filter(TripSession.updated_at < now - TRIP_CFG["KEEP_ANY_S"]).delete(synchronize_session=False)
         NavHandoff.query.filter(NavHandoff.updated_at < now - TRIP_CFG["KEEP_ANY_S"]).delete(synchronize_session=False)
         db.session.commit()
@@ -3220,10 +3224,17 @@ def api_trip_ping():
             trip = TripSession(id=trip_id, created_at=now, updated_at=now, state="tracking",
                                drive_seconds=0.0, drive_distance_m=0.0, max_speed=0.0, announced=False)
             db.session.add(trip)
+            if dest_lat is None:
+                h0 = NavHandoff.query.get(trip_id)
+                if h0 is not None:
+                    dest_lat, dest_lon = h0.spot_lat, h0.spot_lon       # a hand-off: the picked spot is the destination
         if dest_lat is not None:
             trip.dest_lat, trip.dest_lon = dest_lat, dest_lon
 
         parked = None
+        resumed = False
+        if trip.state == "parked" and _handoff_resume(trip, lat, lon, accuracy, speed, now):
+            resumed = True                     # it was a guess, and the car is driving again: back to tracking the drive
         if trip.state == "parked":
             # Settled while the page was away (e.g. phone locked after parking): announce it once.
             if not trip.announced:
@@ -3238,6 +3249,8 @@ def api_trip_ping():
                 trip.announced = True
 
         handoff = _handoff_after_ping(trip, lat, lon, speed, now)
+        if handoff is not None and resumed:
+            handoff["resumed"] = True
         db.session.commit()
         return jsonify({"state": trip.state, "keep_tracking": True, "parked": parked, "handoff": handoff})
     except Exception as exc:
@@ -3278,8 +3291,8 @@ def _handoff_should_ask(h, trip, now):
         return False
     if h.state == "arrived" or (trip is not None and trip.state == "parked"):
         return True
-    if trip is not None and trip.state == "driving" and trip.updated_at and now - trip.updated_at < 60:
-        return False                       # still moving at vehicle speed a moment ago
+    if trip is not None and trip.state in ("driving", "stopped") and trip.drive_ts and now - trip.drive_ts < 30:
+        return False                       # still moving at vehicle speed a moment ago (or just stopped at a light)
     return _handoff_age(h, now) >= c["HANDOFF_ASK_AFTER_S"]
 
 
@@ -3294,6 +3307,43 @@ def _handoff_after_ping(trip, lat, lon, speed, now):
             h.state, h.arrived_ts = "arrived", now
         h.updated_at = now
     return {"state": h.state, "arrived": h.state == "arrived", "ask": _handoff_should_ask(h, trip, now)}
+
+
+def _handoff_resume(trip, lat, lon, accuracy, reported_speed, now):
+    """A hand-off trip that was concluded "parked" automatically, not yet answered, and the car is moving at driving
+    speed away from that place: the stop was a red light, a jam or a gap in the signal. Undo the guess and keep
+    following the drive. Only for unanswered hand-offs: a confirmed parking event is never touched."""
+    c = TRIP_CFG
+    h = NavHandoff.query.get(trip.id)
+    if h is None or h.state not in ("active", "arrived"):
+        return False
+    det = _handoff_detection(trip)
+    if det is None or det.source in ("user_confirmed", "auto_confirmed"):
+        return False
+    if accuracy is not None and accuracy > c["MAX_ACCURACY_M"]:
+        return False
+    dt = (now - trip.last_ts) if trip.last_ts else None
+    if reported_speed is not None:
+        speed = reported_speed
+    elif dt and 0.5 <= dt <= 60 and trip.last_lat is not None:
+        speed = haversine_m(trip.last_lat, trip.last_lon, lat, lon) / dt
+    else:
+        speed = 0.0
+    trip.last_lat, trip.last_lon, trip.last_speed, trip.last_ts = lat, lon, speed, now
+    far = trip.drive_lat is None or haversine_m(lat, lon, trip.drive_lat, trip.drive_lon) > 200.0
+    if speed < c["VEHICLE_SPEED_MS"] or speed > c["MAX_PLAUSIBLE_SPEED_MS"] or not far:
+        return False
+    _undo_detection(det)
+    trip.state, trip.log_id, trip.announced = "driving", None, False
+    trip.drive_lat, trip.drive_lon, trip.drive_ts = lat, lon, now
+    trip.updated_at = now
+    h.state, h.arrived_ts, h.updated_at = "active", None, now
+    print(f"[trip] {trip.id[:6]}… was moving again: automatic parking guess withdrawn")
+    return True
+
+
+def _place_payload(lat, lon, name, source, when):
+    return {"lat": round(lat, 6), "lon": round(lon, 6), "name": name, "source": source, "at": int(when)}
 
 
 def _undo_detection(det):
@@ -3374,12 +3424,13 @@ def api_trip_handoff():
         det = _handoff_detection(trip)
         parked = None
         if det is not None and trip.drive_lat is not None:
-            parked = {"segment_name": det.segment_name,
+            parked = {"segment_name": det.segment_name, "lat": round(trip.drive_lat, 6), "lon": round(trip.drive_lon, 6),
                       "near_spot": haversine_m(trip.drive_lat, trip.drive_lon, h.spot_lat, h.spot_lon) <= TRIP_CFG["SAME_SPOT_M"]}
         if h.state in ("active", "arrived") and _handoff_age(h, now) > TRIP_CFG["HANDOFF_MAX_AGE_S"]:
             return jsonify({"state": "expired", "ask": False})
-        return jsonify({"state": h.state, "ask": _handoff_should_ask(h, trip, now),
-                        "spot_name": h.spot_name, "age_s": round(_handoff_age(h, now)), "parked": parked})
+        return jsonify({"state": h.state, "ask": _handoff_should_ask(h, trip, now), "trip_state": trip.state if trip else None,
+                        "spot_name": h.spot_name, "spot": {"lat": h.spot_lat, "lon": h.spot_lon},
+                        "age_s": round(_handoff_age(h, now)), "parked": parked})
     except Exception as exc:
         db.session.rollback()
         print(f"[trip] handoff status failed ({exc})")
@@ -3388,58 +3439,97 @@ def api_trip_handoff():
 
 @app.route("/api/trip/confirm", methods=["POST"])
 def api_trip_confirm():
-    """The answer to "Did you park there?": here | elsewhere | later."""
+    """
+    The answer to "Did you park there?" / "Where did you park?":
+      here      - at the spot picked before "Let's go"
+      detected  - where automatic detection thinks the car stopped
+      current   - somewhere else: right where the phone is now (lat, lon required)
+      none      - somewhere else, don't save anything (removes a guess at the picked spot)
+      later     - not parked yet: keep following the drive (withdraws an automatic guess that was not confirmed)
+    -> {status, state, saved, parked: {lat, lon, name, source, at} | null}
+    """
     if not _check_rate_limit(f"tripconfirm:{_client_ip()}", max_requests=10, window_seconds=60):
         return jsonify({"error": "Too many requests."}), 429
     data = request.get_json(silent=True, force=True) or {}
     trip_id = str(data.get("trip_id", ""))
     answer = str(data.get("answer", ""))
-    if not _TRIP_ID_RE.match(trip_id) or answer not in ("here", "elsewhere", "later"):
-        return jsonify({"error": "trip_id and answer (here, elsewhere or later) are required."}), 400
+    if answer == "elsewhere":
+        answer = "none"                                       # older app versions
+    if not _TRIP_ID_RE.match(trip_id) or answer not in ("here", "detected", "current", "none", "later"):
+        return jsonify({"error": "trip_id and answer (here, detected, current, none or later) are required."}), 400
+    cur_lat, cur_lon = _opt_float(data.get("lat")), _opt_float(data.get("lon"))
+    if answer == "current" and (cur_lat is None or cur_lon is None or not _in_service_area(cur_lat, cur_lon)):
+        return jsonify({"error": "Your location is needed (and must be in the service area) to save it."}), 400
     now = time.time()
+    c = TRIP_CFG
     try:
         h = NavHandoff.query.filter_by(id=trip_id).with_for_update().first()
         if h is None:
             return jsonify({"error": "Unknown trip."}), 404
-        if answer == "later" or h.state in ("confirmed", "declined"):
-            return jsonify({"status": "ok", "state": h.state, "saved": h.state == "confirmed"})
-
+        if h.state in ("confirmed", "declined"):
+            return jsonify({"status": "ok", "state": h.state, "saved": h.state == "confirmed", "parked": None})
         trip = TripSession.query.filter_by(id=trip_id).with_for_update().first()
         det = _handoff_detection(trip)
-        near = (det is not None and trip.drive_lat is not None and
-                haversine_m(trip.drive_lat, trip.drive_lon, h.spot_lat, h.spot_lon) <= TRIP_CFG["SAME_SPOT_M"])
-        saved_name = None
-        if answer == "here":
-            if det is not None and near:
-                det.source, det.confidence = "auto_confirmed", 1.0
-                h.log_id, saved_name = det.ml_feedback_id, det.segment_name
+        det_lat = trip.drive_lat if (det is not None and trip is not None) else None
+        det_lon = trip.drive_lon if (det is not None and trip is not None) else None
+
+        if answer == "later":
+            # Still driving: an automatic guess was wrong. Keep the trip alive and ask again later.
+            if det is not None and det.source not in ("user_confirmed", "auto_confirmed"):
+                _undo_detection(det)
+                trip.state, trip.log_id, trip.announced = "driving", None, False
+            h.state, h.arrived_ts, h.updated_at = "active", None, now
+            db.session.commit()
+            return jsonify({"status": "ok", "state": h.state, "saved": False, "parked": None})
+
+        if answer == "detected" and det is None:
+            answer = "here"                                   # the guess is gone: fall back to the picked spot
+        target = {"here": (h.spot_lat, h.spot_lon, h.spot_name),
+                  "detected": (det_lat, det_lon, det.segment_name if det else None),
+                  "current": (cur_lat, cur_lon, None)}.get(answer)
+        parked = None
+        if target is None:                                    # none: nothing saved
+            if det is not None and det_lat is not None and \
+                    haversine_m(det_lat, det_lon, h.spot_lat, h.spot_lon) <= c["SAME_SPOT_M"]:
+                _undo_detection(det)                          # the guess was the picked spot, and that is not where they parked
+            if trip is not None and trip.state != "parked":
+                trip.state = "discarded"
+            h.state = "declined"
+        else:
+            t_lat, t_lon, t_name = target
+            if det is not None and det_lat is not None and haversine_m(det_lat, det_lon, t_lat, t_lon) <= c["SAME_SPOT_M"]:
+                det.source, det.confidence = "auto_confirmed", 1.0          # the guess was right: confirm, don't duplicate
+                h.log_id = det.ml_feedback_id
+                name = det.segment_name or t_name
+                plat, plon = det_lat, det_lon
             else:
                 if det is not None:
-                    _undo_detection(det)         # it guessed a different place: the user knows better
+                    _undo_detection(det)                      # it guessed a different place: the user knows better
                 when = h.arrived_ts or now
-                entry, info = _log_parking_event(h.spot_lat, h.spot_lon, h.dest_lat, h.dest_lon, when)
+                entry, info = _log_parking_event(t_lat, t_lon, h.dest_lat, h.dest_lon, when)
                 new_det = ParkingDetection(
                     ml_feedback_id=entry.id, source="user_confirmed", confidence=1.0,
                     dwell_seconds=None,
                     drive_seconds=round(trip.drive_seconds or 0.0, 1) if trip else None,
                     drive_distance_m=round(trip.drive_distance_m or 0.0, 1) if trip else None,
-                    near_destination=True, charger_unplugged=False,
+                    near_destination=haversine_m(t_lat, t_lon, h.dest_lat or t_lat, h.dest_lon or t_lon) <= c["SAME_SPOT_M"] * 2,
+                    charger_unplugged=False,
                     segment_name=(info["matched_segment_name"] or "")[:128] or None,
                     undo_token=secrets.token_urlsafe(16))
                 db.session.add(new_det)
-                h.log_id, saved_name = entry.id, new_det.segment_name
+                h.log_id = entry.id
+                close_name = new_det.segment_name if (info.get("matched_distance_m") or 1e9) <= 150 else None
+                name = (t_name if answer == "here" else None) or close_name or (str(data.get("name") or "")[:80] or None)
+                plat, plon = t_lat, t_lon
             if trip is not None:
                 trip.state, trip.log_id, trip.announced = "parked", h.log_id, True
+                trip.drive_lat, trip.drive_lon = plat, plon
             h.state = "confirmed"
-        else:  # elsewhere
-            if det is not None and near:
-                _undo_detection(det)             # the guess was the chosen spot, and they did not park there
-            if trip is not None and trip.state != "parked":
-                trip.state = "discarded"
-            h.state = "declined"
+            parked = _place_payload(plat, plon, name, answer, h.arrived_ts or now)
         h.answer, h.updated_at = answer, now
         db.session.commit()
-        return jsonify({"status": "ok", "state": h.state, "saved": h.state == "confirmed", "segment_name": saved_name})
+        return jsonify({"status": "ok", "state": h.state, "saved": h.state == "confirmed", "parked": parked,
+                        "segment_name": parked["name"] if parked else None})
     except Exception as exc:
         db.session.rollback()
         print(f"[trip] confirm failed ({exc})")
@@ -3968,9 +4058,9 @@ def parse_place_query(q: str):
         singles = [w for w in idx if " " not in w]
         for i, t in enumerate(tokens):
             hit = idx.get(t) or (idx.get(t[:-1]) if t.endswith("s") else None)
-            if not hit and len(t) >= 5:                      # "pharmcy", "restarant"
+            if not hit and len(t) >= 5 and not _is_name_prefix(t):   # "pharmcy", "restarant" (but not "cafesj…")
                 near = difflib.get_close_matches(t, singles, n=1, cutoff=0.82)
-                hit = idx.get(near[0]) if near else None
+                hit = idx.get(near[0]) if near and not t.startswith(near[0]) else None
             if hit:
                 cat = hit
                 tokens.pop(i)
@@ -3978,13 +4068,73 @@ def parse_place_query(q: str):
     return cat, tokens
 
 
+def _is_name_prefix(t: str) -> bool:
+    """True when some place name in the directory has a word starting with t (so t is a name, not a typo)."""
+    import bisect
+    idx = _PLACES_MEM.get("index")
+    if not idx:
+        return False
+    words = idx["words"]
+    i = bisect.bisect_left(words, t)
+    return i < len(words) and words[i].startswith(t)
+
+
 # ---- the directory ------------------------------------------------------------------------------------------
+# Every named place in the Yerevan area (cafés, shops, museums, hotels, gyms, offices, parks...), not just the five
+# search categories, so a place can be found by its NAME the moment it is typed, without waiting for Photon.
+_PLACES_KEY = "places:directory:v2"
+_PLACES_KEY_OLD = "places:directory"
+_PLACE_OTHER_KEYS = ("amenity", "shop", "tourism", "historic", "leisure", "healthcare", "office", "craft", "club")
+_PLACE_SKIP = {
+    ("amenity", v) for v in ("parking", "parking_entrance", "parking_space", "bicycle_parking", "motorcycle_parking",
+                             "fuel", "bench", "waste_basket", "waste_disposal", "recycling", "toilets", "vending_machine",
+                             "drinking_water", "shelter", "telephone", "post_box", "charging_station", "clock",
+                             "grit_bin", "loading_dock", "taxi", "bus_station", "fountain", "parcel_locker")
+} | {("leisure", v) for v in ("pitch", "track", "picnic_table", "playground", "slipway", "firepit")} | {("office", "yes")}
+_PLACE_LANDMARK_KEYS = {"tourism", "historic", "leisure"}
+_PLACE_LABELS = {
+    ("amenity", "bar"): "Bar", ("amenity", "pub"): "Pub", ("amenity", "nightclub"): "Nightclub",
+    ("amenity", "theatre"): "Theatre", ("amenity", "cinema"): "Cinema", ("amenity", "place_of_worship"): "Church",
+    ("amenity", "hospital"): "Hospital", ("amenity", "clinic"): "Clinic", ("amenity", "dentist"): "Dentist",
+    ("amenity", "doctors"): "Doctor", ("amenity", "school"): "School", ("amenity", "university"): "University",
+    ("amenity", "college"): "College", ("amenity", "kindergarten"): "Kindergarten", ("amenity", "library"): "Library",
+    ("amenity", "post_office"): "Post office", ("amenity", "police"): "Police", ("amenity", "townhall"): "Town hall",
+    ("amenity", "marketplace"): "Market", ("amenity", "arts_centre"): "Arts centre", ("amenity", "community_centre"): "Community centre",
+    ("amenity", "car_wash"): "Car wash", ("amenity", "car_rental"): "Car rental", ("amenity", "veterinary"): "Vet",
+    ("amenity", "embassy"): "Embassy", ("office", "diplomatic"): "Embassy", ("tourism", "hotel"): "Hotel",
+    ("tourism", "hostel"): "Hostel", ("tourism", "guest_house"): "Guest house", ("tourism", "apartment"): "Apartments",
+    ("tourism", "museum"): "Museum", ("tourism", "gallery"): "Gallery", ("tourism", "attraction"): "Attraction",
+    ("tourism", "viewpoint"): "Viewpoint", ("tourism", "artwork"): "Artwork", ("leisure", "park"): "Park",
+    ("leisure", "fitness_centre"): "Gym", ("leisure", "sports_centre"): "Sports centre", ("leisure", "stadium"): "Stadium",
+    ("leisure", "garden"): "Garden", ("leisure", "swimming_pool"): "Pool", ("shop", "mall"): "Shopping mall",
+    ("shop", "department_store"): "Department store", ("shop", "hairdresser"): "Hairdresser", ("shop", "beauty"): "Beauty salon",
+    ("shop", "car_repair"): "Car repair", ("shop", "car"): "Car dealer", ("shop", "mobile_phone"): "Phone shop",
+    ("shop", "clothes"): "Clothes", ("shop", "shoes"): "Shoes", ("shop", "books"): "Books", ("shop", "florist"): "Florist",
+    ("shop", "jewelry"): "Jewellery", ("shop", "electronics"): "Electronics", ("shop", "alcohol"): "Wine & spirits",
+    ("shop", "wine"): "Wine shop", ("shop", "confectionery"): "Sweets", ("shop", "pastry"): "Pastry shop",
+    ("shop", "optician"): "Optician", ("shop", "furniture"): "Furniture", ("shop", "hardware"): "Hardware",
+    ("shop", "gift"): "Gifts", ("shop", "toys"): "Toys", ("shop", "kiosk"): "Kiosk", ("shop", "cosmetics"): "Cosmetics",
+}
+
+
+def _place_label(key, value):
+    lab = _PLACE_LABELS.get((key, value))
+    if lab:
+        return lab
+    v = str(value or "").replace("_", " ").replace(";", ", ").strip()
+    if not v or v == "yes":
+        return {"shop": "Shop", "office": "Office", "tourism": "Place to visit", "historic": "Historic site"}.get(key, "Place")
+    v = v[:1].upper() + v[1:]
+    return f"{v} shop" if key == "shop" else v
+
+
 def _places_overpass_query() -> str:
     bb = f"{MAP_BOUNDS['lat_min']:.5f},{MAP_BOUNDS['lon_min']:.5f},{MAP_BOUNDS['lat_max']:.5f},{MAP_BOUNDS['lon_max']:.5f}"
-    return ('[out:json][timeout:80];('
+    named = "".join(f'nwr["name"]["{k}"]({bb});' for k in _PLACE_OTHER_KEYS)
+    return ('[out:json][timeout:180][maxsize:536870912];('
             f'nwr["amenity"~"^(restaurant|fast_food|food_court|cafe|ice_cream|pharmacy|atm|bank)$"]({bb});'
             f'nwr["shop"~"^(bakery|coffee|chemist|supermarket|convenience|greengrocer|butcher)$"]({bb});'
-            ');out center tags qt;')
+            f'{named});out center tags qt;')
 
 
 def _places_from_overpass(elements):
@@ -3992,9 +4142,15 @@ def _places_from_overpass(elements):
     for el in elements:
         tags = el.get("tags") or {}
         sub = next(((k, tags[k]) for k in ("amenity", "shop") if (k, tags.get(k)) in _PLACE_SUBTYPE), None)
-        if not sub:
-            continue
-        cat, label = _PLACE_SUBTYPE[sub]
+        kind = None
+        if sub:
+            cat, label = _PLACE_SUBTYPE[sub]
+        else:
+            other = next(((k, tags[k]) for k in _PLACE_OTHER_KEYS if tags.get(k) and (k, tags[k]) not in _PLACE_SKIP), None)
+            if not other or not (tags.get("name") or tags.get("name:en")):
+                continue
+            cat, label = "place", _place_label(*other)
+            kind = "landmark" if other[0] in _PLACE_LANDMARK_KEYS or other == ("amenity", "place_of_worship") else "address"
         lat = el.get("lat", (el.get("center") or {}).get("lat"))
         lon = el.get("lon", (el.get("center") or {}).get("lon"))
         if lat is None or lon is None:
@@ -4002,16 +4158,20 @@ def _places_from_overpass(elements):
         name = tags.get("name:en") or tags.get("name") or tags.get("brand") or tags.get("operator") or ""
         if not name and cat not in _PLACE_UNNAMED_OK:
             continue
-        alts = {_norm_text(tags[k]) for k in ("name", "name:en", "name:ru", "name:hy", "int_name", "brand", "brand:en", "operator") if tags.get(k)}
+        alts = {_norm_text(tags[k]) for k in ("name", "name:en", "name:ru", "name:hy", "int_name", "old_name", "alt_name",
+                                              "short_name", "brand", "brand:en", "operator") if tags.get(k)}
         cuisine = (tags.get("cuisine") or "").split(";")[0].replace("_", " ").strip().title()
-        items.append({
-            "c": cat, "s": label, "n": name[:80], "a": sorted(alts)[:6],
+        item = {
+            "c": cat, "s": label, "n": name[:80], "a": sorted(alts)[:8],
             "ad": " ".join(x for x in (tags.get("addr:street"), tags.get("addr:housenumber")) if x)[:70],
             "cu": cuisine[:24] if cat == "food" else "",
             "lat": round(lat, 5), "lon": round(lon, 5),
             "oh": parse_opening_hours(tags.get("opening_hours")),
-        })
-    return items[:20000]
+        }
+        if kind:
+            item["k"] = kind
+        items.append(item)
+    return items[:80000]
 
 
 def _refresh_places():
@@ -4023,12 +4183,12 @@ def _refresh_places():
     last = None
     for url in urls:
         try:
-            data = _http_json(url, timeout=90, method="POST", data=body,
+            data = _http_json(url, timeout=200, method="POST", data=body,
                               headers={"Content-Type": "application/x-www-form-urlencoded"})
             items = _places_from_overpass(data.get("elements", []))
             if len(items) < 20:
                 raise RuntimeError(f"only {len(items)} places returned")
-            _ld_put("places:directory", {"fetched_at": time.time(), "items": items})
+            _ld_put(_PLACES_KEY, {"fetched_at": time.time(), "items": items})
             print(f"[places] stored {len(items)} OpenStreetMap places")
             return len(items)
         except Exception as exc:
@@ -4037,8 +4197,9 @@ def _refresh_places():
     raise RuntimeError(f"all Overpass endpoints failed: {_redact(last)}")
 
 
-_PLACES_MEM = {"checked": 0.0, "fetched_at": None, "items": []}
+_PLACES_MEM = {"checked": 0.0, "fetched_at": None, "items": [], "index": None}
 _PLACES_TTL_S = 7 * 24 * 3600
+_PLACES_LOCK = threading.Lock()
 
 
 def _places_state():
@@ -4050,17 +4211,194 @@ def _places_state():
     if os.environ.get("POI_SOURCE", "auto").strip().lower() == "curated":
         return st                                          # offline/dev mode: never call out
     try:
-        doc, _ = _ld_get("places:directory")
+        doc, _ = _ld_get(_PLACES_KEY)
         if doc and doc.get("items"):
             if st["fetched_at"] != doc.get("fetched_at"):
-                st.update(items=doc["items"], fetched_at=doc.get("fetched_at"))
+                _set_places(doc["items"], doc.get("fetched_at"))
             if now - float(doc.get("fetched_at", 0)) > _PLACES_TTL_S and _ld_claim("places:refresh", 3600):
                 _run_in_background(_refresh_places)
-        elif _ld_claim("places:refresh", 3600):
-            _run_in_background(_refresh_places)
+        else:
+            if not st["items"]:                            # first deploy of the bigger directory: use the old one meanwhile
+                old, _ = _ld_get(_PLACES_KEY_OLD)
+                if old and old.get("items"):
+                    _set_places(old["items"], old.get("fetched_at"))
+            if _ld_claim("places:refresh", 3600):
+                _run_in_background(_refresh_places)
     except Exception as exc:
         print(f"[places] directory read failed ({_redact(exc)})")
     return st
+
+
+def _set_places(items, fetched_at):
+    index = _build_place_index(items)
+    with _PLACES_LOCK:
+        _PLACES_MEM.update(items=items, fetched_at=fetched_at, index=index)
+        _TOKEN_CACHE.clear()
+
+
+# ---- name search: an index of words, typo- and alphabet-tolerant ------------------------------------------------
+# Names in Yerevan come in Armenian, Russian and English. Every name is also indexed in Latin letters, and the query is
+# too, so "gemini" finds "Ջեմինի" and "kofe" finds "Кофе". Each query word may be the start of a word ("starb"), part
+# of one ("bucks"), or off by a letter or two ("starbuks"). Ranking: how well every word matched, a bonus when the name
+# starts with what was typed, and nearer places first among equal matches.
+_HY_LAT = {"ա": "a", "բ": "b", "գ": "g", "դ": "d", "ե": "e", "զ": "z", "է": "e", "ը": "y", "թ": "t", "ժ": "zh", "ի": "i",
+           "լ": "l", "խ": "kh", "ծ": "ts", "կ": "k", "հ": "h", "ձ": "dz", "ղ": "gh", "ճ": "ch", "մ": "m", "յ": "y", "ն": "n",
+           "շ": "sh", "ո": "o", "չ": "ch", "պ": "p", "ջ": "j", "ռ": "r", "ս": "s", "վ": "v", "տ": "t", "ր": "r", "ց": "ts",
+           "ւ": "v", "փ": "p", "ք": "k", "օ": "o", "ֆ": "f", "և": "ev"}
+_RU_LAT = {"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z", "и": "i", "й": "y",
+           "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f",
+           "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya"}
+
+
+def _to_latin(s: str) -> str:
+    if not s or s.isascii():
+        return s
+    s = s.replace("ու", "u")
+    out = []
+    for i, ch in enumerate(s):
+        if ch in ("ե", "ո") and (i == 0 or not s[i - 1].isalpha()):
+            out.append("ye" if ch == "ե" else "vo")      # word-initial: Yerevan, Vosku
+        else:
+            out.append(_HY_LAT.get(ch) or _RU_LAT.get(ch) or ch)
+    return "".join(out)
+
+
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _words(s: str):
+    return _WORD_RE.findall(s)
+
+
+def _build_place_index(items):
+    t0 = time.time()
+    word_items: dict[str, list[int]] = {}
+    names = []
+    for i, p in enumerate(items):
+        base = {_norm_text(p.get("n") or "")} | set(p.get("a") or [])
+        ws = set()
+        for t in base:
+            if not t:
+                continue
+            ws.update(_words(t))
+            lat = _to_latin(t)
+            if lat != t:
+                ws.update(_words(lat))
+        nn = _norm_text(p.get("n") or "")
+        names.append((nn, _to_latin(nn)))
+        for w in ws:
+            word_items.setdefault(w, []).append(i)
+    words = sorted(word_items)
+    by_first: dict[str, list[str]] = {}
+    for w in words:
+        by_first.setdefault(w[0], []).append(w)
+    print(f"[places] indexed {len(items)} places, {len(words)} words in {time.time() - t0:.2f}s")
+    return {"words": words, "word_items": word_items, "names": names, "by_first": by_first}
+
+
+def _lev_within(a: str, b: str, k: int) -> int:
+    """Levenshtein distance if <= k, else k + 1 (stops early)."""
+    if abs(len(a) - len(b)) > k:
+        return k + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        best = i
+        for j, cb in enumerate(b, 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
+            if cur[j] < best:
+                best = cur[j]
+        if best > k:
+            return k + 1
+        prev = cur
+    return prev[-1]
+
+
+_TOKEN_CACHE: dict[str, dict] = {}
+
+
+def _token_matches(qt: str, idx) -> dict:
+    """word -> score for one query word: 3 exact, 2.4 start of word, 1.4 inside a word, 1.1/0.9 typo."""
+    hit = _TOKEN_CACHE.get(qt)
+    if hit is not None:
+        return hit
+    import bisect
+    words = idx["words"]
+    res = {}
+    i = bisect.bisect_left(words, qt)
+    while i < len(words) and words[i].startswith(qt):
+        res[words[i]] = 3.0 if words[i] == qt else 2.4
+        i += 1
+    if len(qt) >= 3:
+        for w in words:
+            if qt in w and w not in res:
+                res[w] = 1.4
+    if len(qt) >= 4:
+        k = 1 if len(qt) < 7 else 2
+        cands = set(idx["by_first"].get(qt[0], ()))
+        if len(qt) >= 5:                                   # a wrong first letter is rare, but allow it for longer words
+            cands.update(w for w in words if len(w) >= len(qt) - k and w[1:3] == qt[1:3])
+        for w in cands:
+            if w in res or len(w) < len(qt) - k:
+                continue
+            full = _lev_within(qt, w, k) if len(w) <= len(qt) + k else k + 1
+            if full <= k:
+                res[w] = 1.1
+            elif len(w) > len(qt) and _lev_within(qt, w[:len(qt)], k) <= k:
+                res[w] = 0.9                               # still typing a longer word, with a typo
+    if len(_TOKEN_CACHE) > 3000:
+        _TOKEN_CACHE.clear()
+    _TOKEN_CACHE[qt] = res
+    return res
+
+
+def _query_words(tokens):
+    out = []
+    for t in tokens:
+        for w in _words(_norm_text(t)):
+            out.append(_to_latin(w) if not w.isascii() else w)
+    return [w for w in out if w]
+
+
+def rank_places(items, idx, tokens, olat, olon, cat=None, limit=8, full_query=""):
+    """Places whose names match every query word (or all but one, for 3+ words), best first."""
+    qws = _query_words(tokens)
+    if not qws or idx is None:
+        return []
+    per_token = []
+    for qw in qws:
+        item_score: dict[int, float] = {}
+        for w, sc in _token_matches(qw, idx).items():
+            for i in idx["word_items"].get(w, ()):
+                if sc > item_score.get(i, 0.0):
+                    item_score[i] = sc
+        per_token.append(item_score)
+    need = len(qws) if len(qws) < 3 else len(qws) - 1
+    totals: dict[int, list] = {}
+    for item_score in per_token:
+        for i, sc in item_score.items():
+            t = totals.setdefault(i, [0.0, 0])
+            t[0] += sc
+            t[1] += 1
+    fq = _to_latin(_norm_text(full_query or " ".join(tokens)))
+    scored = []
+    for i, (sc, n) in totals.items():
+        if n < need:
+            continue
+        p = items[i]
+        if p.get("c") == "fuel" or (cat and p.get("c") != cat):
+            continue
+        nn, nl = idx["names"][i]
+        if fq and (nn.startswith(fq) or nl.startswith(fq)):
+            sc += 1.5
+        elif fq and (fq in nn or fq in nl):
+            sc += 0.6
+        sc -= (len(qws) - n) * 1.5
+        d = haversine_m(olat, olon, p["lat"], p["lon"])
+        sc -= 0.55 * math.log2(1.0 + d / 1000.0)           # 1 km away costs ~0.55, 7 km ~1.65
+        scored.append((sc, d, i))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [items[i] for _, _, i in scored[:limit]]
 
 
 def _place_open_now(p, now):
@@ -4071,9 +4409,9 @@ def _place_result(p, olat, olon, now, q_tokens=()):
     cat = p["c"]
     title = p["n"] or p["s"]
     bits = [p["s"] if p["n"] else "", p.get("cu") or "", p.get("ad") or ""]
-    subtitle = " · ".join(b for b in bits if b) or PLACE_CATS[cat]["title"]
+    subtitle = " · ".join(b for b in bits if b) or PLACE_CATS.get(cat, {}).get("title", "Place")
     return {
-        "title": title, "subtitle": subtitle, "kind": _PLACE_ICON_KIND[cat], "category": cat,
+        "title": title, "subtitle": subtitle, "kind": p.get("k") or _PLACE_ICON_KIND.get(cat, "address"), "category": cat,
         "lat": p["lat"], "lon": p["lon"], "open_now": _place_open_now(p, now),
         "distance_m": int(round(haversine_m(olat, olon, p["lat"], p["lon"]))),
     }
@@ -4103,10 +4441,12 @@ def search_places(cat, tokens, olat, olon, limit=8):
         return [], "Loading nearby places… try again in a moment."
     now = _yerevan_now()
     note = ""
-    found = _place_matches(items, cat, tokens)
-    if not found and cat and tokens:
-        found = _place_matches(items, cat, [])
+    if tokens:
+        found = rank_places(items, st.get("index"), tokens, olat, olon, cat=cat, limit=limit)
+        if found:
+            return [_place_result(p, olat, olon, now) for p in found], note
         note = f"No “{' '.join(tokens)}” nearby. Showing {PLACE_CATS[cat]['plural']} instead."
+    found = _place_matches(items, cat, [])
     found.sort(key=lambda p: haversine_m(olat, olon, p["lat"], p["lon"]))
     near = [p for p in found if haversine_m(olat, olon, p["lat"], p["lon"]) <= 3000]
     chosen = (near if len(near) >= 3 else found)[:limit]
@@ -4124,24 +4464,83 @@ def _search_cache_get(key):
 
 
 def _search_cache_put(key, value):
-    if len(_SEARCH_CACHE) > 400:
+    if len(_SEARCH_CACHE) > 600:
         _SEARCH_CACHE.clear()
     _SEARCH_CACHE[key] = (time.time(), value)
+
+
+_SEARCH_POOL = None
+
+
+def _search_pool():
+    global _SEARCH_POOL
+    if _SEARCH_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _SEARCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="search")
+    return _SEARCH_POOL
+
+
+def _photon_search(q, olat, olon):
+    url = (f"https://photon.komoot.io/api/?q={urllib.parse.quote(q)}&lat={olat:.4f}&lon={olon:.4f}"
+           f"&zoom=14&limit=8&bbox=44.40,40.10,44.60,40.25")
+    req = urllib.request.Request(url, headers={"User-Agent": "YerevanParkingApp/1.0"})
+    out = []
+    with urllib.request.urlopen(req, timeout=1.8) as resp:
+        data = json.loads(resp.read().decode())
+    for feat in data.get("features", []):
+        props = feat.get("properties", {})
+        coords = feat.get("geometry", {}).get("coordinates", [])
+        if len(coords) != 2:
+            continue
+        lon, lat = coords[0], coords[1]
+        housenumber = props.get("housenumber", "")
+        street = props.get("street") or ""
+        name = props.get("name") or ""
+        city = props.get("city") or props.get("town") or "Yerevan"
+        if name and props.get("osm_key") not in ("highway", "place"):
+            title = name                                     # a named place: show its name, the address underneath
+            sub = ", ".join(x for x in [f"{street} {housenumber}".strip(), props.get("district"), city] if x)
+            kind = "landmark" if props.get("osm_key") in ("tourism", "historic", "leisure") else "address"
+        else:
+            title = (f"{street} {housenumber}".strip() if housenumber and street else (street or name))
+            sub = ", ".join(x for x in [props.get("district"), city, "Armenia"] if x)
+            kind = "address"
+        if title:
+            out.append({"title": title, "subtitle": sub, "kind": kind, "lat": lat, "lon": lon})
+    return out
+
+
+def _nominatim_search(q):
+    nom_q = urllib.parse.quote(f"{q}, Yerevan, Armenia")
+    url = f"https://nominatim.openstreetmap.org/search?q={nom_q}&format=json&limit=5&bounded=0&viewbox=44.40,40.22,44.60,40.12"
+    req = urllib.request.Request(url, headers={"User-Agent": "YerevanParkingApp/1.0"})
+    out = []
+    with urllib.request.urlopen(req, timeout=1.8) as resp:
+        for item in json.loads(resp.read().decode()):
+            lat, lon = float(item["lat"]), float(item["lon"])
+            parts = [p.strip() for p in item.get("display_name", "").split(",")]
+            title = ", ".join(parts[:2]) if len(parts) >= 2 else parts[0]
+            subtitle = ", ".join(parts[2:4]) if len(parts) >= 4 else "Yerevan, Armenia"
+            out.append({"title": title, "subtitle": subtitle, "kind": "address", "lat": lat, "lon": lon})
+    return out
 
 
 @app.route("/api/search")
 def api_search():
     """
     Search-as-you-type for the whole app.
-      category ("food", "pharmacy", "gas"...)  -> nearest places of that kind, by name, with address and open/closed
-      brand + category ("cvs pharmacies")      -> that brand if it exists nearby, else the category with a note
-      anything else                            -> places whose name matches, landmarks, streets, addresses
-    Returns {"results": [...], "note": str, "category": str|None}. Each result has title, subtitle, kind, lat, lon,
-    distance_m and (for places with known hours) open_now.
+      category ("food", "pharmacy"...)          -> nearest places of that kind, by name, with address and open/closed
+      brand + category ("cvs pharmacies")       -> that brand if it exists nearby, else the category with a note
+      anything else                             -> places by NAME (instant, from the local directory), landmarks,
+                                                   streets, then addresses from Photon/Nominatim
+      &quick=1                                  -> local answers only (no outside calls): the app asks this first, on
+                                                   every keystroke, and the full answer replaces it a moment later
+    Returns {"results": [...], "note": str, "category": str|None, "complete": bool}.
     """
     query = request.args.get("q", "").strip()[:80]
+    quick = request.args.get("quick") == "1"
     if len(query) < 2:
-        return jsonify({"results": [], "note": "", "category": None})
+        return jsonify({"results": [], "note": "", "category": None, "complete": True})
 
     try:
         origin_lat = float(request.args.get("lat", MAP_CENTER[0]))
@@ -4152,113 +4551,87 @@ def api_search():
     except (TypeError, ValueError):
         origin_lat, origin_lon = MAP_CENTER
 
-    ckey = (_norm_text(query), round(origin_lat, 3), round(origin_lon, 3))
-    cached = _search_cache_get(ckey)
+    ckey = (_norm_text(query), round(origin_lat, 3), round(origin_lon, 3), quick)
+    cached = _search_cache_get(ckey) or (_search_cache_get(ckey[:3] + (False,)) if quick else None)
     if cached is not None:
         return jsonify(cached)
 
     cat, tokens = parse_place_query(query)
     results, note, seen_keys = [], "", set()
 
+    def seen(title, lat, lon):
+        k1, k2 = f"{title.lower()}:{round(lat, 3)}:{round(lon, 3)}", title.lower()
+        if k1 in seen_keys or k2 in seen_keys:
+            return True
+        seen_keys.update((k1, k2))
+        return False
+
     # 1. category / brand search in the directory: fast, no network
     if cat:
         found, note = search_places(cat, tokens, origin_lat, origin_lon)
         if found:
-            env = {"results": found, "note": note, "category": cat}
+            env = {"results": found, "note": note, "category": cat, "complete": True}
             _search_cache_put(ckey, env)
             return jsonify(env)
-        results_from_dir = []
-    else:
-        # a name typed on its own ("carrefour", "dalma garden") may be a place in the directory
-        results_from_dir = []
-        if len(query) >= 3:
-            items = _places_state()["items"]
-            now = _yerevan_now()
-            toks = [t for t in _norm_text(query).split(" ") if t and t not in _PLACE_STOPWORDS]
-            if toks:
-                hits = _place_matches(items, None, toks)
-                hits.sort(key=lambda p: haversine_m(origin_lat, origin_lon, p["lat"], p["lon"]))
-                results_from_dir = [_place_result(p, origin_lat, origin_lon, now) for p in hits[:4]]
-                for r in results_from_dir:
-                    seen_keys.add(f"{r['title'].lower()}:{round(r['lat'], 4)}:{round(r['lon'], 4)}")
-    results.extend(results_from_dir)
 
-    # 2. landmarks, street segments, Photon and Nominatim (addresses, other named places)
     normalized_q = query.lower()
     for syn, target in YEREVAN_STREET_SYNONYMS.items():
         if syn in normalized_q:
             normalized_q = normalized_q.replace(syn, target.lower())
+    has_digit = any(ch.isdigit() for ch in query)
 
+    # the outside services start now, in parallel, while the local answers are worked out
+    futures = []
+    if not quick:
+        pool = _search_pool()
+        futures.append(pool.submit(_photon_search, normalized_q, origin_lat, origin_lon))
+        if has_digit or "/" in query or len(query) >= 4:
+            futures.append(pool.submit(_nominatim_search, normalized_q))
+
+    # 2. places by name: the whole OpenStreetMap directory, instantly
+    if not cat and len(query) >= 2:
+        st = _places_state()
+        now = _yerevan_now()
+        toks = [t for t in _norm_text(query).split(" ") if t and t not in _PLACE_STOPWORDS] or [_norm_text(query)]
+        for p in rank_places(st["items"], st.get("index"), toks, origin_lat, origin_lon, limit=5, full_query=query):
+            r = _place_result(p, origin_lat, origin_lon, now)
+            if not seen(r["title"], r["lat"], r["lon"]):
+                results.append(r)
+
+    # 3. landmarks and parking streets
     for poi in FALLBACK_POIS:
         p_name = poi["name"]
         if normalized_q in p_name.lower() or query.lower() in p_name.lower():
-            key = p_name.lower()
-            if key not in seen_keys:
-                seen_keys.add(key)
+            if not seen(p_name, poi["lat"], poi["lon"]):
                 results.append({"title": p_name, "subtitle": f"Landmark ({poi['type'].replace('_', ' ').title()}) • Kentron, Yerevan",
                                 "kind": "landmark", "lat": poi["lat"], "lon": poi["lon"]})
-
     for f in PARKING_FEATURES:
         f_name = f.get("name", "")
-        if f_name and f_name != "Unnamed Segment":
-            if normalized_q in f_name.lower() or query.lower() in f_name.lower():
-                key = f_name.lower()
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    lat, lon = _extract_lat_lon(f)
-                    results.append({"title": f_name, "subtitle": "Street / Parking Segment • Yerevan",
-                                    "kind": "street", "lat": lat, "lon": lon})
+        if f_name and f_name != "Unnamed Segment" and (normalized_q in f_name.lower() or query.lower() in f_name.lower()):
+            lat, lon = _extract_lat_lon(f)
+            if f_name.lower() not in seen_keys:
+                seen(f_name, lat, lon)
+                results.append({"title": f_name, "subtitle": "Street / Parking Segment • Yerevan",
+                                "kind": "street", "lat": lat, "lon": lon})
 
-    try:
-        search_term = urllib.parse.quote(normalized_q)
-        photon_url = (f"https://photon.komoot.io/api/?q={search_term}&lat={origin_lat:.4f}&lon={origin_lon:.4f}"
-                      f"&zoom=14&limit=8&bbox=44.40,40.10,44.60,40.25")
-        req = urllib.request.Request(photon_url, headers={"User-Agent": "YerevanParkingApp/1.0"})
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
-            data = json.loads(resp.read().decode())
-            for feat in data.get("features", []):
-                props = feat.get("properties", {})
-                coords = feat.get("geometry", {}).get("coordinates", [])
-                if len(coords) == 2:
-                    lon, lat = coords[0], coords[1]
-                    housenumber = props.get("housenumber", "")
-                    street = props.get("street") or props.get("name") or ""
-                    city = props.get("city") or props.get("town") or "Yerevan"
-                    title = (f"{street} {housenumber}".strip() if housenumber else street) if street else props.get("name", "")
-                    if not title:
-                        continue
-                    subtitle = ", ".join(p for p in [props.get("district"), city, "Armenia"] if p)
-                    key = f"{title.lower()}:{round(lat, 4)}:{round(lon, 4)}"
-                    if key not in seen_keys and title.lower() not in seen_keys:
-                        seen_keys.add(key)
-                        seen_keys.add(title.lower())
-                        results.append({"title": title, "subtitle": subtitle, "kind": "address", "lat": lat, "lon": lon})
-    except Exception as exc:
-        print(f"[search] Photon API call skipped/failed ({exc})")
-
-    if len(results) < 4 or "/" in query or any(char.isdigit() for char in query):
-        try:
-            nom_q = urllib.parse.quote(f"{normalized_q}, Yerevan, Armenia")
-            nom_url = f"https://nominatim.openstreetmap.org/search?q={nom_q}&format=json&limit=5&bounded=0&viewbox=44.40,40.22,44.60,40.12"
-            req = urllib.request.Request(nom_url, headers={"User-Agent": "YerevanParkingApp/1.0"})
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                for item in json.loads(resp.read().decode()):
-                    lat, lon = float(item["lat"]), float(item["lon"])
-                    parts = [p.strip() for p in item.get("display_name", "").split(",")]
-                    title = ", ".join(parts[:2]) if len(parts) >= 2 else parts[0]
-                    subtitle = ", ".join(parts[2:4]) if len(parts) >= 4 else "Yerevan, Armenia"
-                    key = f"{title.lower()}:{round(lat, 4)}:{round(lon, 4)}"
-                    if key not in seen_keys and title.lower() not in seen_keys:
-                        seen_keys.add(key)
-                        seen_keys.add(title.lower())
-                        results.append({"title": title, "subtitle": subtitle, "kind": "address", "lat": lat, "lon": lon})
-        except Exception as exc:
-            print(f"[search] Nominatim API call skipped/failed ({exc})")
+    # 4. addresses and anything else, from Photon / Nominatim (at most ~1.8 s, both at once)
+    if futures:
+        from concurrent.futures import wait as _fwait
+        done, _ = _fwait(futures, timeout=2.0)
+        for fut in futures:
+            if fut not in done:
+                continue
+            try:
+                for r in fut.result():
+                    if not seen(r["title"], r["lat"], r["lon"]):
+                        results.append(r)
+            except Exception as exc:
+                print(f"[search] address lookup skipped/failed ({_redact(exc)})")
 
     results = results[:8]
     for r in results:
         r.setdefault("distance_m", int(round(haversine_m(origin_lat, origin_lon, r["lat"], r["lon"]))))
-    env = {"results": results, "note": note, "category": cat}
+    env = {"results": results, "note": note, "category": cat, "complete": not quick}
     if results:
         _search_cache_put(ckey, env)
     return jsonify(env)
@@ -4285,13 +4658,95 @@ def _straight_route(flat, flon, tlat, tlon):
             "source": "straight"}
 
 
+# ---- drive time with traffic -------------------------------------------------------------------------------------
+# OSRM's duration is free-flow time on empty roads, so it ran short in central Yerevan. The time shown is now that
+# free-flow time adjusted by the app's own traffic picture along the actual route (no extra network call, no paid API):
+#   * every ~120 m of the route is matched to the nearest street the app knows; its congestion is the live reading
+#     when a traffic provider is configured, otherwise the time-of-day model behind the traffic badge;
+#   * congestion becomes a slowdown the same way live readings are converted (60% slower = congestion 100);
+#   * the city-wide "busier/quieter than usual" ratio from live data nudges it further;
+#   * plus a fixed urban allowance for lights and turns that OSRM's car profile under-counts in a dense centre.
+# Tune with ROUTE_URBAN_FACTOR (default 1.12) and ROUTE_EXTRA_S (default 30) if real drives come out consistently off.
+_ROUTE_GRID = {"ts": -1.0, "cells": {}}
+_ROUTE_CELL = 0.0005                     # ~55 m
+
+
+def _route_street_grid():
+    idx = _segment_index()
+    if _ROUTE_GRID["ts"] == idx["ts"] and _ROUTE_GRID["cells"]:
+        return _ROUTE_GRID["cells"]
+    cells: dict = {}
+    for sid, seg in idx["by_id"].items():
+        if seg["type"] in ("lot", "unavailable"):
+            continue
+        pts = seg.get("points") or [(seg["lat"], seg["lon"])]
+        for la, lo in pts:
+            cells.setdefault((int(la / _ROUTE_CELL), int(lo / _ROUTE_CELL)), []).append((sid, la, lo))
+    _ROUTE_GRID.update(ts=idx["ts"], cells=cells)
+    return cells
+
+
+def _resample(coords, step_m=120.0):
+    out = [tuple(coords[0])]
+    carry = 0.0
+    for (a_lat, a_lon), (b_lat, b_lon) in zip(coords, coords[1:]):
+        seg = haversine_m(a_lat, a_lon, b_lat, b_lon)
+        if seg <= 0:
+            continue
+        pos = step_m - carry
+        while pos <= seg:
+            f = pos / seg
+            out.append((a_lat + (b_lat - a_lat) * f, a_lon + (b_lon - a_lon) * f))
+            pos += step_m
+        carry = (carry + seg) % step_m
+    return out[:400]
+
+
+def route_traffic_adjust(coords, free_flow_s, now=None):
+    """-> (duration_s, info). info: factor, congestion 0-100, level, matched (share of the route on known streets)."""
+    now = now or _yerevan_now()
+    try:
+        urban = float(os.environ.get("ROUTE_URBAN_FACTOR", "1.12"))
+        extra = float(os.environ.get("ROUTE_EXTRA_S", "30"))
+    except ValueError:
+        urban, extra = 1.12, 30.0
+    cells = _route_street_grid()
+    seg_cache: dict = {}
+    vals, matched = [], 0
+    pts = _resample(coords) if len(coords) >= 2 else []
+    for la, lo in pts:
+        ci, cj = int(la / _ROUTE_CELL), int(lo / _ROUTE_CELL)
+        best, best_d = None, 45.0
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                for sid, pla, plo in cells.get((ci + di, cj + dj), ()):
+                    d = haversine_m(la, lo, pla, plo)
+                    if d < best_d:
+                        best, best_d = sid, d
+        if best is not None:
+            if best not in seg_cache:
+                seg_cache[best] = segment_traffic(best, now)["congestion"]
+            vals.append(seg_cache[best])
+            matched += 1
+        else:                                               # a road the app has no street for: the area's usual level
+            vals.append(_simulated_traffic("", la, lo, "unspecified", now)["typical"])
+    cong = sum(vals) / len(vals) if vals else _simulated_traffic("", MAP_CENTER[0], MAP_CENTER[1], "unspecified", now)["typical"]
+    slow = 1.0 / max(0.4, 1.0 - 0.006 * cong)              # congestion 50 -> 1.43x, 25 -> 1.18x
+    city = fetch_live_traffic_multiplier() ** 0.5          # 1.0 without live data
+    factor = urban * slow * city
+    level = "light" if cong < 25 else ("moderate" if cong < 50 else ("heavy" if cong < 75 else "very heavy"))
+    info = {"factor": round(factor, 2), "congestion": round(cong, 1), "level": level,
+            "matched": round(matched / len(pts), 2) if pts else 0.0, "free_flow_s": int(free_flow_s)}
+    return int(round(free_flow_s * factor + extra)), info
+
+
 @app.route("/api/route")
 def api_route():
     """
     Preview line from the user to a parking spot (drawn on the map; never used to navigate).
     ?from=lat,lon&to=lat,lon -> {coords:[[lat,lon],...], distance_m, duration_s, source: osrm|straight}
     Falls back to a straight line (source=straight) whenever the routing server is down or slow, so the app always
-    has something to draw. Duration is free-flow driving time: it does NOT include live traffic.
+    has something to draw. duration_s includes traffic (route_traffic_adjust); traffic.free_flow_s is the empty-road time.
     """
     try:
         flat, flon = (float(x) for x in request.args.get("from", "").split(","))
@@ -4307,8 +4762,13 @@ def api_route():
 
     key = (round(flat, 4), round(flon, 4), round(tlat, 4), round(tlon, 4))
     hit = _ROUTE_CACHE.get(key)
-    if hit and time.time() - hit[0] < 90:
-        return jsonify(hit[1])
+    if hit and time.time() - hit[0] < 600:                 # the road geometry; traffic is applied fresh every time
+        out = dict(hit[1])
+        try:
+            out["duration_s"], out["traffic"] = route_traffic_adjust(out["coords"], out["duration_s"])
+        except Exception:
+            pass
+        return jsonify(out)
 
     base = os.environ.get("OSRM_URL", "https://router.project-osrm.org").strip().rstrip("/")
     url = (f"{base}/route/v1/driving/{flon:.6f},{flat:.6f};{tlon:.6f},{tlat:.6f}"
@@ -4338,6 +4798,11 @@ def api_route():
         if len(_ROUTE_CACHE) > 500:
             _ROUTE_CACHE.clear()
         _ROUTE_CACHE[key] = (time.time(), out)
+    out = dict(out)
+    try:
+        out["duration_s"], out["traffic"] = route_traffic_adjust(out["coords"], out["duration_s"])
+    except Exception as exc:                                # never lose the route over the estimate
+        print(f"[route] traffic adjustment skipped ({_redact(exc)})")
     return jsonify(out)
 
 

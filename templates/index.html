@@ -791,6 +791,9 @@
     box-shadow: 0 6px 20px rgba(0,0,0,.5);
     animation: dropIn .5s var(--ease) both;
   }
+  .dest-callout, .dc-stem { transition: opacity .3s var(--ease-close), transform .3s var(--ease-close); }
+  .route-on .dest-callout, .route-on .dc-stem { animation: none; opacity: 0; transform: translateX(-50%) translateY(6px) scale(.92); pointer-events: none; }
+  .route-on .dc-stem { transform: translateY(6px); }
   .dc-ico { width: 34px; height: 34px; border-radius: 11px; flex-shrink: 0; background-size: 100% 100%; }
   .dc-text b { display: block; max-width: 150px; overflow: hidden; text-overflow: ellipsis; font-size: 14px; font-weight: 700; line-height: 1.15; }
   .dc-text span { display: block; font-size: 12px; color: var(--fog); margin-top: 1px; }
@@ -1853,6 +1856,10 @@ function initMap() {
   bindOneFingerZoom();
 }
 
+function segmentDetailsAllowed() {
+  return !(Route.active || (currentDest && lastRecs.length));
+}
+
 // ---- One-finger zoom, as in Google and Yandex Maps -----------------------------------------------------------------
 // Double-tap and keep the finger down, then drag: down zooms in, up zooms out, around the point that was tapped.
 // A plain double-tap still zooms in one step. Leaflet never sees these touches, so the map does not pan meanwhile.
@@ -2133,6 +2140,10 @@ function loadParkingData(retryCount) {
               ${isAdminMode ? `<div class="pk-pop-row"><span>${props.centroid_lat != null ? props.centroid_lat.toFixed(5) : '--'}, ${props.centroid_lon != null ? props.centroid_lon.toFixed(5) : '--'}</span></div>` : ''}
             </div>
           `);
+
+          // the details open only while exploring the map; with a destination's spots and route on screen a tap does nothing
+          layer.off('click', layer._openPopup, layer);
+          layer.on('click', (e) => { if (isAdminMode || segmentDetailsAllowed()) layer.openPopup(e.latlng); });
 
           if (isAdminMode) {
             layer.on('click', (e) => {
@@ -4613,7 +4624,8 @@ const RouteLayer = L.Layer.extend({
     this._cb = this._base.getContext('2d');
     this._cw = this._wave.getContext('2d');
     m.on('moveend zoomend resize', this._reset, this);
-    m.on('zoomstart', this._hide, this);
+    m.on('zoomanim', this._hide, this);                 // CSS zoom animations (buttons, double-tap): hide, redraw at the end
+    m.on('zoom', this._onZoom, this);                   // step-by-step zooms (glides, pinches): redraw each frame
     this._alive = true;
     this._reset();
     this._tick = this._tick.bind(this);
@@ -4622,10 +4634,15 @@ const RouteLayer = L.Layer.extend({
   onRemove(m) {
     this._alive = false;
     m.off('moveend zoomend resize', this._reset, this);
-    m.off('zoomstart', this._hide, this);
+    m.off('zoomanim', this._hide, this);
+    m.off('zoom', this._onZoom, this);
     L.DomUtil.remove(this._base); L.DomUtil.remove(this._wave);
   },
-  _hide() { this._paused = true; this._base.style.opacity = 0; this._wave.style.opacity = 0; },
+  _hide() { this._paused = true; this._anim = true; this._base.style.opacity = 0; this._wave.style.opacity = 0; },
+  _onZoom() {
+    if (this._anim || this._raf) return;
+    this._raf = requestAnimationFrame(() => { this._raf = null; if (!this._anim) this._reset(); });
+  },
   _reset() {
     if (!this._alive) return;
     const m = this._map, size = m.getSize(), dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -4645,6 +4662,7 @@ const RouteLayer = L.Layer.extend({
     this._len = this._cum[this._cum.length - 1] || 1;
     this._drawBase();
     this._paused = false;
+    this._anim = false;
   },
   _path(ctx) {
     ctx.beginPath();
@@ -4735,6 +4753,7 @@ function showRoute(data, lat, lon) {
   Route.layer = new RouteLayer(coords, data.source === 'straight').addTo(map);
   Route.bounds = L.latLngBounds(coords.map(c => L.latLng(c[0], c[1])));
   Route.active = true;
+  map.getContainer().classList.add('route-on');          // the destination's name card steps aside so it never covers the route
   const mins = Math.max(1, Math.round((data.duration_s || 0) / 60));
   const eta = clock(new Date(Date.now() + (data.duration_s || 0) * 1000));
   Route.bubble = L.marker([lat, lon], {
@@ -4782,6 +4801,7 @@ function clearRoute(keepSeq) {
   if (Route.bubble) { map.removeLayer(Route.bubble); Route.bubble = null; }
   if (Route.attr) { map.attributionControl.removeAttribution('Route: OSRM'); Route.attr = false; }
   Route.active = false; Route.bounds = null;
+  if (map) map.getContainer().classList.remove('route-on');
 }
 
 function routePadding() {
@@ -4790,11 +4810,60 @@ function routePadding() {
   return { tl: [34, 118], br: [34, covered + 40] };
 }
 
+// Frames the route with as little movement as possible:
+//   * already all on screen and not zoomed far out      -> nothing moves (switching between two nearby spots)
+//   * it would fit at the current zoom, just off-screen -> slide only as far as needed, no zoom
+//   * otherwise                                         -> glide to the zoom where the whole route JUST fits (not a
+//                                                          whole level further out, as rounding to whole zooms did)
+function routeFitView() {
+  const pad = routePadding();
+  const snap = map.options.zoomSnap;
+  map.options.zoomSnap = 0.05;                                    // fractional: the tightest zoom that still shows it all
+  const z = Math.min(18, map.getBoundsZoom(Route.bounds, false, L.point(pad.tl[0] + pad.br[0], pad.tl[1] + pad.br[1])));
+  map.options.zoomSnap = snap;
+  // centre of the padded viewport at that zoom (fitBounds' own arithmetic)
+  const nw = map.project(Route.bounds.getNorthWest(), z), se = map.project(Route.bounds.getSouthEast(), z);
+  const off = L.point(pad.br[0] - pad.tl[0], pad.br[1] - pad.tl[1]).divideBy(2);
+  const center = map.unproject(nw.add(se).divideBy(2).add(off), z);
+  return { z, center, pad };
+}
+
 function fitRoute(animate) {
   if (!Route.active || !Route.bounds) return;
-  const pad = routePadding();
-  Route.progUntil = Date.now() + (animate ? 1000 : 200);          // moves WE make must not trigger the "you panned away" refocus
-  map.fitBounds(Route.bounds, { paddingTopLeft: pad.tl, paddingBottomRight: pad.br, animate: !!animate, duration: 0.6, maxZoom: 18 });
+  // the map is still gliding somewhere (e.g. to the destination): frame the route once it has settled
+  if (Route.mapMoving || map._animatingZoom || (map._panAnim && map._panAnim._inProgress)) {
+    map.once('moveend', () => setTimeout(() => fitRoute(animate), 40));
+    return;
+  }
+  const { z, center, pad } = routeFitView();
+  const cz = map.getZoom();
+  const moveDone = (ms) => { Route.progUntil = Date.now() + ms + 400; };   // moves WE make must not trigger the refocus
+  if (!animate) { moveDone(0); map.setView(center, z, { animate: false }); return; }
+
+  if (routeFullyVisible() && cz >= z - 0.9) return;               // already in view: leave the map alone
+
+  if (cz <= z + 0.02 && cz >= z - 0.9) {
+    // fits at this zoom: slide just enough to bring every part of it inside the padded area
+    const size = map.getSize();
+    const a = map.latLngToContainerPoint(Route.bounds.getNorthWest()), b = map.latLngToContainerPoint(Route.bounds.getSouthEast());
+    const left = pad.tl[0], top = pad.tl[1], right = size.x - pad.br[0], bottom = size.y - pad.br[1];
+    let dx = 0, dy = 0;
+    if (a.x < left) dx = a.x - left; else if (b.x > right) dx = b.x - right;
+    if (a.y < top) dy = a.y - top; else if (b.y > bottom) dy = b.y - bottom;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 2) return;
+    const dur = Math.min(1.1, 0.55 + dist / 900);
+    moveDone(dur * 1000);
+    map.panBy([dx, dy], { animate: true, duration: dur, easeLinearity: 0.2 });
+    return;
+  }
+  // a change of zoom: a slow, smooth glide (about 1-1.6 s, longer for bigger changes)
+  const dur = Math.min(1.6, 0.9 + Math.abs(z - cz) * 0.25);
+  moveDone(dur * 1000);
+  const snap = map.options.zoomSnap;
+  map.options.zoomSnap = 0;                                       // keep the fractional zoom (flyTo rounds otherwise)
+  map.flyTo(center, z, { duration: dur, easeLinearity: 0.15 });
+  map.once('moveend', () => { map.options.zoomSnap = snap; });
 }
 
 // Move or zoom the map so the route is no longer all on screen -> after ROUTE_REFOCUS_MS without touching the map it
@@ -4818,6 +4887,8 @@ function bindRouteFollow() {
       fitRoute(true);
     }, ROUTE_REFOCUS_MS);
   };
+  map.on('movestart zoomstart', () => { Route.mapMoving = true; });
+  map.on('moveend', () => { Route.mapMoving = false; });
   map.on('zoomend moveend', () => { if (Route.bubble) { clearTimeout(placeRouteBubble._t); placeRouteBubble._t = setTimeout(placeRouteBubble, 60); } });
   map.on('dragstart zoomstart', () => { if (Date.now() >= Route.progUntil) clearTimeout(Route.timer); });
   // any movement we did not make ourselves (drag, pinch, double-tap, wheel, arrow keys) starts the wait

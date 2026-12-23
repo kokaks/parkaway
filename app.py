@@ -450,6 +450,26 @@ class NavHandoff(db.Model):
     log_id = db.Column(db.Integer, nullable=True)      # MLFeedback row the answer confirmed or created
 
 
+class EtaSample(db.Model):
+    """One real drive, to learn how long drives in Yerevan really take compared with OSRM's empty-road time.
+    Written when "Let's go" is tapped (the estimate shown), completed when the car is followed all the way to the spot
+    (the actual time). No route, no location: only times, the distance and the hour."""
+    __tablename__ = 'eta_samples'
+
+    id = db.Column(db.Integer, primary_key=True)
+    trip_id = db.Column(db.String(64), unique=True, nullable=False)
+    created_at = db.Column(db.Float, nullable=False, index=True)
+    free_s = db.Column(db.Float, nullable=False)        # OSRM empty-road time
+    model_s = db.Column(db.Float, nullable=False)       # what the app showed
+    distance_m = db.Column(db.Float, nullable=False)
+    hour = db.Column(db.Integer, nullable=False)        # Yerevan local hour at the start
+    weekend = db.Column(db.Boolean, nullable=False)
+    drive_start = db.Column(db.Float, nullable=True)    # first sample at driving speed
+    last_ping = db.Column(db.Float, nullable=True)
+    gappy = db.Column(db.Boolean, nullable=False, default=False)   # a gap in the pings: the drive was not followed
+    actual_s = db.Column(db.Float, nullable=True)       # start of driving -> arrived at the spot
+
+
 class ParkingDetection(db.Model):
     """How an MLFeedback row came to exist automatically (kept apart so ml_feedback keeps its schema)."""
     __tablename__ = 'parking_detections'
@@ -3302,9 +3322,11 @@ def _handoff_after_ping(trip, lat, lon, speed, now):
     if h is None:
         return None
     if h.state == "active":
+        _eta_sample_ping(trip, now)
         slow = speed is None or speed < TRIP_CFG["VEHICLE_SPEED_MS"]
         if trip.state == "parked" or (slow and haversine_m(lat, lon, h.spot_lat, h.spot_lon) <= TRIP_CFG["HANDOFF_ARRIVE_M"]):
             h.state, h.arrived_ts = "arrived", now
+            _eta_sample_finish(trip, now)
         h.updated_at = now
     return {"state": h.state, "arrived": h.state == "arrived", "ask": _handoff_should_ask(h, trip, now)}
 
@@ -3393,6 +3415,7 @@ def api_trip_start():
         trip.updated_at = now
         if lat is not None and lon is not None and _in_service_area(lat, lon) and trip.last_lat is None:
             trip.last_lat, trip.last_lon, trip.last_ts, trip.last_speed = lat, lon, now, 0.0
+        _eta_sample_start(trip_id, data.get("route"), now)
         db.session.commit()
         return jsonify({"state": "active", "ask_after_s": TRIP_CFG["HANDOFF_ASK_AFTER_S"]})
     except Exception as exc:
@@ -3902,6 +3925,11 @@ _YTRAFFIC_PAGE = r"""<!doctype html>
 <title>Live traffic</title>
 <style>
   html, body, #map { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #e9e7e2; }
+  #eta { position: absolute; z-index: 5; left: 12px; right: 12px; top: calc(env(safe-area-inset-top) + 70px); display: none;
+         max-width: 420px; margin: 0 auto; padding: 12px 16px; border-radius: 18px; background: #1b1d24; color: #eef0f4;
+         font: 500 14px/1.35 -apple-system, system-ui, sans-serif; box-shadow: 0 6px 20px rgba(0,0,0,.35); }
+  #eta b { display: block; font-size: 22px; font-weight: 700; color: #f5a536; }
+  #eta span { color: #a3a7b4; font-size: 13px; }
   #err { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; text-align: center;
          padding: 28px; font: 500 15px/1.5 -apple-system, system-ui, sans-serif; color: #eef0f4; background: #1b1d24; }
 </style>
@@ -3919,7 +3947,7 @@ _YTRAFFIC_PAGE = r"""<!doctype html>
 </script>
 <script src="https://api-maps.yandex.ru/2.1/?apikey=__KEY__&lang=en_US&csp=true" onerror="fail('script')"></script>
 </head><body>
-<div id="map"></div><div id="err"></div>
+<div id="map"></div><div id="eta"></div><div id="err"></div>
 <script>
 (function () {
   if (typeof ymaps === 'undefined') { fail('script'); return; }
@@ -3953,6 +3981,36 @@ _YTRAFFIC_PAGE = r"""<!doctype html>
       if (c.length === 2 && isFinite(c[0]) && isFinite(c[1]))
         map.geoObjects.add(new ymaps.Placemark(c, { iconContent: String(i + 1), hintContent: 'Parking spot ' + (i + 1) }, { preset: 'islands#orangeCircleIcon' }));
     });
+
+    // Route mode (rf/rt): Yandex's own route with live traffic, shown on this Yandex map with Yandex's travel time.
+    // (Yandex's free terms allow its routing and traffic data only on a Yandex map, so the time is shown here.)
+    function pt(k) { var c = (q.get(k) || '').split(',').map(parseFloat); return (c.length === 2 && isFinite(c[0]) && isFinite(c[1])) ? c : null; }
+    var rf = pt('rf'), rt = pt('rt');
+    if (rf && rt) {
+      var mr = new ymaps.multiRouter.MultiRoute(
+        { referencePoints: [rf, rt], params: { routingMode: 'auto', avoidTrafficJams: true } },
+        { boundsAutoApply: true, routeActiveStrokeColor: '#f5a536', routeActiveStrokeWidth: 6,
+          wayPointStartIconColor: '#2f6fd6', wayPointFinishIconColor: '#f5a536', zoomMargin: [150, 40, 60, 40] });
+      map.geoObjects.add(mr);
+      var box = document.getElementById('eta');
+      function showEta() {
+        var r = mr.getActiveRoute();
+        if (!r) return;
+        var dt = r.properties.get('durationInTraffic') || r.properties.get('duration') || {};
+        var dur = r.properties.get('duration') || {}, dist = r.properties.get('distance') || {};
+        var arrive = new Date(Date.now() + (dt.value || 0) * 1000);
+        var hh = String(arrive.getHours()).padStart(2, '0') + ':' + String(arrive.getMinutes()).padStart(2, '0');
+        box.innerHTML = '';
+        var b = document.createElement('b'); b.textContent = (dt.text || '') + ' with traffic now';
+        var s1 = document.createElement('span');
+        s1.textContent = 'Arrive ' + hh + ' · ' + (dist.text || '') + (dur.text ? ' · ' + dur.text + ' without traffic' : '') + ' · to ' + (q.get('rn') || 'your parking spot');
+        box.appendChild(b); box.appendChild(s1); box.style.display = 'block';
+        post({ event: 'route', seconds: dt.value || null });
+      }
+      mr.model.events.add('requestsuccess', showEta);
+      mr.events.add('activeroutechange', showEta);
+      mr.model.events.add('requestfail', function () { post({ event: 'route_error' }); });
+    }
 
     // tell the app where the user ended up so its own map can follow when this view closes
     function view() { try { var c = map.getCenter(); post({ event: 'view', center: [c[0], c[1]], zoom: map.getZoom() }); } catch (e) {} }
@@ -4702,6 +4760,104 @@ def _resample(coords, step_m=120.0):
     return out[:400]
 
 
+# ---- learning from real drives ------------------------------------------------------------------------------------
+# Every drive started with "Let's go" and followed to the spot (the iPhone app in the background, or parkaway left
+# open) gives one real travel time. Those correct the traffic model: first an overall correction (is the model
+# generally fast or slow for Yerevan?), then one for the time of day. Few drives -> mostly the model; dozens -> mostly
+# what really happened. Only drives that were followed without gaps count, and stops on the way (> 4x the estimate)
+# are ignored.
+_ETA_LEARN = {"at": 0.0, "rows": []}
+_ETA_PRIOR_K = 4.0            # how many real drives the model is "worth"
+
+
+def _eta_sample_start(trip_id, route, now):
+    try:
+        if not isinstance(route, dict):
+            return
+        free_s, model_s, dist = (_opt_float(route.get(k)) for k in ("free_flow_s", "duration_s", "distance_m"))
+        if not free_s or not model_s or not dist or not (30 <= free_s <= 7200) or not (100 <= dist <= 60000):
+            return
+        loc = _yerevan_now()
+        row = EtaSample.query.filter_by(trip_id=trip_id).first() or EtaSample(trip_id=trip_id)
+        row.created_at, row.free_s, row.model_s, row.distance_m = now, free_s, model_s, dist
+        row.hour, row.weekend = loc.hour, loc.weekday() >= 5
+        row.drive_start = row.last_ping = row.actual_s = None
+        row.gappy = False
+        db.session.add(row)
+    except Exception as exc:
+        print(f"[eta] sample not started ({exc})")
+
+
+def _eta_sample_ping(trip, now):
+    row = EtaSample.query.filter_by(trip_id=trip.id).first()
+    if row is None or row.actual_s is not None:
+        return
+    if row.drive_start is not None and row.last_ping and now - row.last_ping > 90:
+        row.gappy = True                                   # the drive was not followed the whole way
+    if row.drive_start is None and trip.state == "driving" and trip.drive_ts:
+        row.drive_start = trip.drive_ts - 5.0              # ~one ping before the first sample at driving speed
+    row.last_ping = now
+
+
+def _eta_sample_finish(trip, now):
+    row = EtaSample.query.filter_by(trip_id=trip.id).first()
+    if row is None or row.actual_s is not None or row.drive_start is None or row.gappy:
+        return
+    actual = now - row.drive_start
+    if 0.5 * row.free_s <= actual <= 4.0 * row.model_s + 300:
+        row.actual_s = round(actual, 1)
+        _ETA_LEARN["at"] = 0.0                             # use it from the next route on
+        print(f"[eta] learned: estimate {row.model_s:.0f}s, actual {actual:.0f}s ({row.distance_m:.0f} m)")
+
+
+def _eta_rows():
+    now = time.time()
+    if now - _ETA_LEARN["at"] < 600:
+        return _ETA_LEARN["rows"]
+    try:
+        q = EtaSample.query.filter(EtaSample.actual_s.isnot(None), EtaSample.created_at > now - 120 * 86400)
+        rows = [(r.free_s, r.model_s, r.actual_s, r.hour, r.weekend) for r in q.order_by(EtaSample.created_at.desc()).limit(2000)]
+    except Exception:
+        rows = _ETA_LEARN["rows"]
+    _ETA_LEARN.update(at=now, rows=rows)
+    return rows
+
+
+def _wmedian(pairs):
+    pairs = sorted(pairs)
+    total = sum(w for _, w in pairs)
+    acc = 0.0
+    for v, w in pairs:
+        acc += w
+        if acc >= total / 2:
+            return v
+    return pairs[-1][0] if pairs else 1.0
+
+
+def eta_learned_factor(prior, extra_s, now):
+    """-> (factor, n_used). prior: the model's free-flow -> real factor for this route right now."""
+    rows = _eta_rows()
+    if not rows:
+        return prior, 0
+    # 1. overall: how far off the model has been (actual vs what was shown)
+    bias = _wmedian([(max(0.4, min(3.0, a / max(30.0, m))), 1.0) for f, m, a, h, we in rows])
+    n_all = len(rows)
+    factor = prior * bias ** (n_all / (n_all + _ETA_PRIOR_K))
+    # 2. this time of day (same kind of day, +-1 hour counts half)
+    hr, we_now = now.hour, now.weekday() >= 5
+    near = []
+    for f, m, a, h, we in rows:
+        if we != we_now:
+            continue
+        dh = min((h - hr) % 24, (hr - h) % 24)
+        if dh <= 1:
+            near.append((max(0.5, min(5.0, (a - extra_s) / max(30.0, f))), 1.0 if dh == 0 else 0.5))
+    w = sum(x for _, x in near)
+    if w > 0:
+        factor = (w * _wmedian(near) + _ETA_PRIOR_K * factor) / (w + _ETA_PRIOR_K)
+    return factor, n_all
+
+
 def route_traffic_adjust(coords, free_flow_s, now=None):
     """-> (duration_s, info). info: factor, congestion 0-100, level, matched (share of the route on known streets)."""
     now = now or _yerevan_now()
@@ -4734,8 +4890,11 @@ def route_traffic_adjust(coords, free_flow_s, now=None):
     slow = 1.0 / max(0.4, 1.0 - 0.006 * cong)              # congestion 50 -> 1.43x, 25 -> 1.18x
     city = fetch_live_traffic_multiplier() ** 0.5          # 1.0 without live data
     factor = urban * slow * city
+    model_factor = factor
+    factor, learned_n = eta_learned_factor(factor, extra, now)
     level = "light" if cong < 25 else ("moderate" if cong < 50 else ("heavy" if cong < 75 else "very heavy"))
-    info = {"factor": round(factor, 2), "congestion": round(cong, 1), "level": level,
+    info = {"factor": round(factor, 2), "model_factor": round(model_factor, 2), "learned_from": learned_n,
+            "congestion": round(cong, 1), "level": level,
             "matched": round(matched / len(pts), 2) if pts else 0.0, "free_flow_s": int(free_flow_s)}
     return int(round(free_flow_s * factor + extra)), info
 
@@ -4819,3 +4978,4 @@ if __name__ == "__main__":
     host = "0.0.0.0" if os.environ.get("PORT") or os.environ.get("RENDER") else "127.0.0.1"
     print(f"[server] Starting Yerevan Smart Parking Recommender server on {host}:{port} (debug={debug_mode})")
     app.run(host=host, port=port, debug=debug_mode)
+  

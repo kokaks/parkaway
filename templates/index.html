@@ -133,6 +133,9 @@
     -webkit-touch-callout: none;
   }
   input { -webkit-user-select: text; user-select: text; }
+  /* while a finger is on the map (double-tap zoom), nothing on the page may be selected or get the iOS callout */
+  html.map-touching, html.map-touching * { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; }
+  #map, #map * { -webkit-touch-callout: none; }
   button { font-family: inherit; }
   .display { font-family: 'Space Grotesk', sans-serif; }
   .hidden { display: none !important; }
@@ -1147,6 +1150,8 @@
     display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 16px rgba(0,0,0,.4);
   }
   #trip-pill { margin-left: auto; }
+  #live-eta-btn { margin-left: auto; font-size: 14px; font-weight: 600; }
+  #live-eta-btn + #trip-pill { margin-left: 8px; }
 
   /* ================= Route preview ================= */
   .route-canvas { position: absolute; left: 0; top: 0; pointer-events: none; }
@@ -1451,6 +1456,7 @@
       <button type="button" id="home-btn" class="press" aria-label="Back to start" title="Back to start" onclick="showLanding()"><span class="ico" style="--icon:var(--i-back)"></span></button>
       <button type="button" id="locate-btn" class="press" aria-label="Show my location" title="Show my location" onclick="locateMe()"><span class="ico" style="--icon:var(--i-locate)"></span></button>
       <!-- Only visible while a drive is being tracked, so automatic parking detection is never invisible -->
+      <button type="button" id="live-eta-btn" class="chip hidden" onclick="openLiveEta()" title="Yandex's travel time with live traffic"><span class="live-dot"></span><span>Live traffic time</span></button>
       <button type="button" id="trip-pill" class="chip hidden" onclick="openMenu()"><span class="live-dot"></span><span id="trip-pill-text">Tracking your drive</span></button>
     </div>
 
@@ -1836,22 +1842,23 @@ function initMap() {
 
   map.on('click', (e) => {
     if (isAdminMode) return;
-    // While the spots for a SEARCHED place are showing, a stray tap while scrolling the map must not replace them.
-    // (A dropped pin can still be nudged by tapping again; closing the spots with the x or a swipe unlocks everything.)
-    if (currentDest && currentDest.method !== 'map_click' && currentDest.method !== 'demo') {
-      if (!currentDest.hinted) {
-        currentDest.hinted = true;
-        showSnack('Pin dropping is paused while your parking spots are showing. Close them (×) to drop a new pin.', 4200);
-      }
-      return;
-    }
-    // a finger tap waits a moment: if it was the first half of a double-tap (zoom), no pin is dropped
     const ll = e.latlng, at = Date.now();
-    if (OneFinger.lastPointer !== 'touch') { setDestination(ll.lat, ll.lng, 'Dropped pin', 'map_click'); return; }
-    setTimeout(() => {
-      if (OneFinger.startedAt > at) return;
+    const handle = () => {
+      // While the spots for a SEARCHED place are showing, a stray tap while scrolling the map must not replace them.
+      // (A dropped pin can still be nudged by tapping again; closing the spots with the x or a swipe unlocks everything.)
+      if (currentDest && currentDest.method !== 'map_click' && currentDest.method !== 'demo') {
+        if (!currentDest.hinted) {
+          currentDest.hinted = true;
+          showSnack('Pin dropping is paused while your parking spots are showing. Close them (×) to drop a new pin.', 4200);
+        }
+        return;
+      }
       setDestination(ll.lat, ll.lng, 'Dropped pin', 'map_click');
-    }, 300);
+    };
+    if (OneFinger.lastPointer !== 'touch') { handle(); return; }
+    // a finger tap waits a moment: if it was the first half of a double-tap (zoom), nothing happens at all, neither a
+    // pin nor the "pin dropping is paused" note
+    setTimeout(() => { if (OneFinger.startedAt <= at) handle(); }, 320);
   });
   bindOneFingerZoom();
 }
@@ -1878,9 +1885,17 @@ function bindOneFingerZoom() {
     suppressUntil = Date.now() + 450;
     map.fire('moveend');                                       // lets the route refocus timer and labels catch up
   };
+  // iOS turns a double-tap into "select the nearest text" (the blue highlight): while a finger is on the map, nothing on
+  // the page can be selected, and any selection that slipped through is cleared
+  const html = document.documentElement;
+  let selTimer = null;
+  const noSelect = () => { clearTimeout(selTimer); html.classList.add('map-touching'); };
+  const allowSelectSoon = () => { clearTimeout(selTimer); selTimer = setTimeout(() => html.classList.remove('map-touching'), 700); };
+  const clearSel = () => { try { const sel = window.getSelection(); if (sel && sel.rangeCount && !(document.activeElement && /INPUT|TEXTAREA/.test(document.activeElement.tagName))) sel.removeAllRanges(); } catch (_) {} };
   host.addEventListener('pointerdown', (e) => {
     OneFinger.lastPointer = e.pointerType;
     if (e.pointerType !== 'touch') return;
+    if (onMap(e)) noSelect();
     down++;
     if (g) { if (e.pointerId !== g.id) finish(true); return; }          // a second finger: becomes a normal pinch
     if (!onMap(e) || down > 1) { cand = lastTap = null; return; }
@@ -1908,6 +1923,8 @@ function bindOneFingerZoom() {
   }, true);
   const up = (e) => {
     if (e.pointerType !== 'touch') return;
+    allowSelectSoon();
+    setTimeout(clearSel, 0);
     down = Math.max(0, down - 1);
     if (g && e.pointerId === g.id) { const moved = g.moved; swallow(e); finish(moved); return; }
     if (cand && e.pointerId === cand.id) {
@@ -1921,7 +1938,13 @@ function bindOneFingerZoom() {
   // the browser still turns the two taps into click / dblclick: those must not drop a pin or zoom a second time
   ['click', 'dblclick'].forEach(t => host.addEventListener(t, (e) => { if (Date.now() < suppressUntil && el.contains(e.target)) swallow(e); }, true));
   // the touch events behind the pointer events would otherwise reach Leaflet's own touch handlers
-  ['touchstart', 'touchmove', 'touchend'].forEach(t => host.addEventListener(t, (e) => { if (g || Date.now() < suppressUntil - 300) e.stopPropagation(); }, { capture: true, passive: true }));
+  ['touchstart', 'touchmove', 'touchend'].forEach(t => host.addEventListener(t, (e) => {
+    if (g || Date.now() < suppressUntil - 300) {
+      e.stopPropagation();
+      if (t === 'touchstart' && g && e.cancelable) e.preventDefault();   // the second tap: no text selection, no page zoom
+    }
+  }, { capture: true, passive: t !== 'touchstart' }));
+  document.addEventListener('selectstart', (e) => { if (html.classList.contains('map-touching')) e.preventDefault(); }, true);
 }
 
 // --------------------------------------------------------------------------
@@ -2668,7 +2691,9 @@ async function undoAutoParked() {
 
 // ---- "Let's go" hand-off and "Did you park there?" ---------------------------------
 function handoffStartBody(pt) {
+  const rd = pt.route || null;
   return {
+    route: rd,
     trip_id: pt.id, spot_lat: pt.spot.lat, spot_lon: pt.spot.lon, spot_name: pt.spot.name || null,
     dest_lat: pt.dest ? pt.dest.lat : null, dest_lon: pt.dest ? pt.dest.lon : null,
     lat: (typeof userLat === 'number') ? userLat : null, lon: (typeof userLon === 'number') ? userLon : null
@@ -2688,7 +2713,10 @@ function startHandoff(spot) {
     id: newTripId(),
     spot: { lat: spot.lat, lon: spot.lon, name: spot.name || '' },
     dest: currentDest ? { lat: currentDest.lat, lon: currentDest.lon } : null,
-    startedAt: Date.now(), snoozeUntil: 0, arrived: false, notified: false
+    startedAt: Date.now(), snoozeUntil: 0, arrived: false, notified: false,
+    // the estimate shown for this exact spot (if its route was on screen): learning material for future estimates
+    route: (Route.data && Route.data.source === 'osrm' && Route.data.free_flow_s && haversineMeters(Route.data.to[0], Route.data.to[1], spot.lat, spot.lon) < 40)
+      ? { free_flow_s: Route.data.free_flow_s, duration_s: Route.data.duration_s, distance_m: Route.data.distance_m } : null
   };
   savePendingTrip();
   tripId = pendingTrip.id;
@@ -4754,6 +4782,9 @@ function showRoute(data, lat, lon) {
   Route.bounds = L.latLngBounds(coords.map(c => L.latLng(c[0], c[1])));
   Route.active = true;
   map.getContainer().classList.add('route-on');          // the destination's name card steps aside so it never covers the route
+  Route.data = { free_flow_s: data.traffic ? data.traffic.free_flow_s : null, duration_s: data.duration_s, distance_m: data.distance_m,
+                 to: [lat, lon], source: data.source };
+  updateLiveEtaBtn();
   const mins = Math.max(1, Math.round((data.duration_s || 0) / 60));
   const eta = clock(new Date(Date.now() + (data.duration_s || 0) * 1000));
   Route.bubble = L.marker([lat, lon], {
@@ -4800,8 +4831,9 @@ function clearRoute(keepSeq) {
   if (Route.layer) { map.removeLayer(Route.layer); Route.layer = null; }
   if (Route.bubble) { map.removeLayer(Route.bubble); Route.bubble = null; }
   if (Route.attr) { map.attributionControl.removeAttribution('Route: OSRM'); Route.attr = false; }
-  Route.active = false; Route.bounds = null;
+  Route.active = false; Route.bounds = null; Route.data = null;
   if (map) map.getContainer().classList.remove('route-on');
+  updateLiveEtaBtn();
 }
 
 function routePadding() {
@@ -5234,7 +5266,8 @@ document.addEventListener('DOMContentLoaded', () => {
 let ytFrame = null;
 let ytTimer = null;
 let ytLastView = null;
-let ytWhy = [];                 // reasons reported by the traffic page (blocked resources, init errors)
+let ytWhy = [];
+let ytRouteMode = false;        // opened from "Live traffic time": closing it leaves our map (and its route) where it was                 // reasons reported by the traffic page (blocked resources, init errors)
 
 function ytEls() {
   return {
@@ -5251,7 +5284,21 @@ function toggleYandexTraffic() {
   if (box.classList.contains('open')) closeYandexTraffic(); else openYandexTraffic();
 }
 
-function openYandexTraffic() {
+// The route to the chosen spot on Yandex's map, with Yandex's own live-traffic travel time (the most accurate time
+// available for free: Yandex's terms only allow its routing and traffic numbers on a Yandex map, so they live there).
+function openLiveEta() {
+  const r = lastRecs[selectedRec];
+  if (!r || userLat == null || userLon == null) return;
+  gaEvent('live_eta_opened', {});
+  openYandexTraffic({ rf: `${userLat.toFixed(6)},${userLon.toFixed(6)}`, rt: `${r.location.lat.toFixed(6)},${r.location.lon.toFixed(6)}`, rn: r.name || '' });
+}
+
+function updateLiveEtaBtn() {
+  const b = $id('live-eta-btn');
+  if (b) b.classList.toggle('hidden', !(document.getElementById('ytraffic') && Route.active && userLat != null));
+}
+
+function openYandexTraffic(route) {
   const { box, toggle, status, error } = ytEls();
   if (!box || box.classList.contains('open')) return;
   closeMenu();
@@ -5259,6 +5306,8 @@ function openYandexTraffic() {
 
   const c = map.getCenter();
   const p = new URLSearchParams({ lat: c.lat.toFixed(6), lon: c.lng.toFixed(6), z: String(map.getZoom()) });
+  ytRouteMode = !!(route && route.rf && route.rt);
+  if (ytRouteMode) { p.set('rf', route.rf); p.set('rt', route.rt); p.set('rn', route.rn || ''); }
   if (userLat != null && userLon != null) { p.set('ulat', userLat.toFixed(6)); p.set('ulon', userLon.toFixed(6)); }
   if (currentDest) { p.set('dlat', currentDest.lat.toFixed(6)); p.set('dlon', currentDest.lon.toFixed(6)); p.set('dl', currentDest.label || ''); }
   if (recMarkers.length) p.set('r', recMarkers.map(m => { const ll = m.getLatLng(); return `${ll.lat.toFixed(6)},${ll.lng.toFixed(6)}`; }).join('|'));
@@ -5286,7 +5335,7 @@ function closeYandexTraffic() {
   if (toggle) toggle.setAttribute('aria-checked', 'false');
   if (ytFrame) { ytFrame.remove(); ytFrame = null; }       // frees the map and stops its traffic refreshes
   // the user may have panned around over there: let our own map follow
-  if (ytLastView && Array.isArray(ytLastView.center)) {
+  if (!ytRouteMode && ytLastView && Array.isArray(ytLastView.center)) {
     map.setView(ytLastView.center, Math.max(3, Math.min(19, ytLastView.zoom || map.getZoom())), { animate: false });
   }
 }
@@ -5310,6 +5359,7 @@ window.addEventListener('message', (e) => {
   const { status } = ytEls();
   if (m.event === 'ready') { clearTimeout(ytTimer); if (status.textContent === 'Loading…') status.textContent = 'Live'; }
   else if (m.event === 'level' && typeof m.level === 'number') status.textContent = `Traffic ${Math.round(m.level)}/10`;
+  else if (m.event === 'route_error') status.textContent = 'Route unavailable';
   else if (m.event === 'view') ytLastView = m;
   else if (m.event === 'csp') {
     ytWhy.push(`blocked ${m.directive}: ${m.blocked}`);

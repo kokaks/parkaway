@@ -606,7 +606,7 @@
   .rec-card.selected .gauge-inner { background: #231f1a; }
   .pill { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 20px; }
   .pill-free   { background: rgba(52,199,123,.15); color: var(--leaf); }
-  .pill-paid   { background: rgba(226,87,76,.15); color: var(--alert); }
+  .pill-paid   { background: rgba(43,70,201,.22); color: #9fb1ff; }
   .pill-lot    { background: rgba(77,143,240,.15); color: var(--sapphire); }
   .pill-unavailable { background: rgba(243,156,18,.15); color: var(--unavailable); }
   .pill-unspecified { background: rgba(148,152,166,.15); color: var(--fog); }
@@ -1156,6 +1156,7 @@
   /* ================= Route preview ================= */
   .route-canvas { position: absolute; left: 0; top: 0; pointer-events: none; }
   .route-bubble-wrap { width: 0; height: 0; }
+  .route-bubble .rb-src { display: block; font-size: 10px; opacity: .6; margin-top: 1px; letter-spacing: .02em; }
   /* where the time bubble goes when "above its pin" would cover the destination's name bubble */
   .route-bubble.below { bottom: auto; top: 12px; }
   .route-bubble.below::after { bottom: auto; top: -5px; }
@@ -1395,7 +1396,7 @@
           <span class="ico" style="--icon:var(--i-search)"></span>
           <span class="ld-bar-text">Where to?</span>
         </button>
-        <button type="button" id="ld-map-btn" class="ld-map press" aria-label="Choose on the map" title="Choose on the map" onclick="enterMapMode()"><span class="ico" style="--icon:var(--i-map)"></span></button>
+        <button type="button" id="ld-map-btn" class="ld-map press" aria-label="Choose on the map" title="Choose on the map" onclick="enterPinMode()"><span class="ico" style="--icon:var(--i-map)"></span></button>
       </div>
       <div class="ld-cats" id="ld-cats"></div>
       <div id="mycar-card" class="mycar-card hidden">
@@ -1432,7 +1433,7 @@
   <div id="nav-scrim" onclick="closeNavSheet()"></div>
   <div id="nav-sheet" role="dialog" aria-label="Open in a maps app">
     <div onclick="closeNavSheet()" style="display:flex; justify-content:center; padding:9px 0 8px; cursor:pointer;"><div class="handle-bar"></div></div>
-    <div class="layers-title">Navigate with</div>
+    <div class="layers-title" id="nav-title">Navigate with</div>
     <p class="steps-sub" id="nav-sub"></p>
     <div id="nav-apps"></div>
   </div>
@@ -1644,8 +1645,8 @@
       <span class="switch"></span>
     </button>
     <div id="legend">
-      <div class="legend-row layer-row"><span class="layer-ico"><span class="swatch" style="background:#e74c3c"></span></span><span class="layer-name">Paid parking (red lines)</span></div>
-      <div class="legend-row layer-row"><span class="layer-ico"><span class="swatch" style="background:#2ecc71"></span></span><span class="layer-name">Free curbside lanes</span></div>
+      <div class="legend-row layer-row"><span class="layer-ico"><span class="swatch" style="background:#2b46c9"></span></span><span class="layer-name">Paid parking (dark blue, ֏)</span></div>
+      <div class="legend-row layer-row"><span class="layer-ico"><span class="swatch" style="background:#2ecc71"></span></span><span class="layer-name">Free curbside lanes (0 ֏)</span></div>
       <div class="legend-row layer-row"><span class="layer-ico"><span class="swatch" style="background:#3498db"></span></span><span class="layer-name">Dedicated parking lots</span></div>
       <div class="legend-row layer-row"><span class="layer-ico"><span class="swatch" style="background:#f39c12"></span></span><span class="layer-name">Unavailable / No Parking</span></div>
       <div class="legend-row layer-row"><span class="layer-ico"><span class="swatch" style="background:#7f8c8d"></span></span><span class="layer-name">Unspecified / general</span></div>
@@ -1844,15 +1845,10 @@ function initMap() {
     if (isAdminMode) return;
     const ll = e.latlng, at = Date.now();
     const handle = () => {
-      // While the spots for a SEARCHED place are showing, a stray tap while scrolling the map must not replace them.
-      // (A dropped pin can still be nudged by tapping again; closing the spots with the x or a swipe unlocks everything.)
-      if (currentDest && currentDest.method !== 'map_click' && currentDest.method !== 'demo') {
-        if (!currentDest.hinted) {
-          currentDest.hinted = true;
-          showSnack('Pin dropping is paused while your parking spots are showing. Close them (×) to drop a new pin.', 4200);
-        }
-        return;
-      }
+      // Pins only in pin-dropping mode (the map button on the start screen). After a search a tap on the map does
+      // nothing at all, so scrolling around never replaces the spots. A dropped pin can be moved by tapping again.
+      if (!pinMode) return;
+      if (currentDest && currentDest.method !== 'map_click' && currentDest.method !== 'demo') return;
       setDestination(ll.lat, ll.lng, 'Dropped pin', 'map_click');
     };
     if (OneFinger.lastPointer !== 'touch') { handle(); return; }
@@ -2199,6 +2195,7 @@ function loadParkingData(retryCount) {
 
 function setDestination(lat, lon, label, method) {
   currentDest = { lat, lon, label, method: method || 'unknown' };
+  if (method !== 'map_click' && method !== 'demo') pinMode = false;     // a searched place: no more pins until the map button
 
   if (destMarker) map.removeLayer(destMarker);
 
@@ -2934,6 +2931,11 @@ function rememberCar(c) {
             logId: c.logId || null, confirmed: !!c.confirmed };
   lsSet(MYCAR_KEY, JSON.stringify(myCar));
   renderMyCar();
+  rerouteForNewOrigin();
+}
+
+function rerouteForNewOrigin() {
+  if (Route.active && currentDest && lastRecs.length) { const r = lastRecs[selectedRec] || lastRecs[0]; routeTo(r.location.lat, r.location.lon); }
 }
 
 // match: only forget if this returns true for the remembered car (e.g. the guess that was just undone)
@@ -2942,6 +2944,7 @@ function forgetCar(match, byUser) {
   myCar = null;
   try { localStorage.removeItem(MYCAR_KEY); } catch (e) {}
   renderMyCar();
+  rerouteForNewOrigin();
   if (byUser) showSnack('Forgot where you parked.', 2500);
 }
 
@@ -2987,13 +2990,41 @@ function showMyCar() {
   }, 120);
 }
 
+// Walking directions back to the car, in the maps app of your choice (the same chooser as "Let's go", walking apps only)
+const WALK_URLS = {
+  yandexmaps: (s, f) => `https://yandex.com/maps/?rtext=${f ? `${cc(f.lat)},${cc(f.lon)}` : ''}~${cc(s.lat)},${cc(s.lon)}&rtt=pd`,
+  google: (s, f) => `https://www.google.com/maps/dir/?api=1&destination=${cc(s.lat)},${cc(s.lon)}&travelmode=walking` + (f ? `&origin=${cc(f.lat)},${cc(f.lon)}` : ''),
+  apple: (s, f) => `https://maps.apple.com/?daddr=${cc(s.lat)},${cc(s.lon)}&dirflg=w` + (f ? `&saddr=${cc(f.lat)},${cc(f.lon)}` : ''),
+  geo: (s) => `geo:${cc(s.lat)},${cc(s.lon)}?q=${cc(s.lat)},${cc(s.lon)}(${encodeURIComponent(s.name || 'My car')})`
+};
+
 function walkToCar() {
   if (!myCar) return;
   gaEvent('mycar_walk', {});
-  const c = `${cc(myCar.lat)},${cc(myCar.lon)}`;
-  const url = isIosDevice() ? `https://maps.apple.com/?daddr=${c}&dirflg=w`
-                            : `https://www.google.com/maps/dir/?api=1&destination=${c}&travelmode=walking`;
-  openExternalUrl(url, false);
+  navMode = 'walk';
+  navSpot = { lat: myCar.lat, lon: myCar.lon, name: 'My car' };
+  $id('nav-title').textContent = 'Walk to your car with';
+  $id('nav-sub').textContent = `${myCar.name || 'Where you parked'} · parked ${carAgo(myCar.at)}`;
+  const last = lsGet('parkaway.walkApp', '') || lsGet('parkaway.navApp', '');
+  const apps = availableNavApps().filter(a => WALK_URLS[a.key]).sort((a, b) => (b.key === last) - (a.key === last));
+  $id('nav-apps').innerHTML = apps.map(a => `
+    <button type="button" class="nav-app" data-app="${a.key}">
+      <span class="nav-app-ico"><span class="ico" style="--icon:var(--i-locate)"></span></span>
+      <span class="nav-app-name">${escapeHtml(a.name)}<small>Walking directions</small></span>
+      ${a.key === last ? '<span class="nav-last">Last used</span>' : ''}
+    </button>`).join('');
+  $id('nav-apps').querySelectorAll('.nav-app').forEach(b => b.addEventListener('click', () => launchNav(b.dataset.app)));
+  $id('nav-scrim').classList.add('open');
+  $id('nav-sheet').classList.add('open');
+}
+
+function launchWalk(app) {
+  const from = (userLat != null && userLon != null && locProblem !== 'denied') ? { lat: userLat, lon: userLon } : null;
+  lsSet('parkaway.walkApp', app.key);
+  gaEvent('walk_launch', { app: app.key });
+  openExternalUrl(WALK_URLS[app.key](navSpot, from), app.key === 'geo');
+  closeNavSheet();
+  navMode = 'drive';
 }
 
 // Keep the screen on while driving so the browser keeps delivering GPS fixes.
@@ -3885,7 +3916,7 @@ function onRecommendationsRendered(recs) {
 // the first fix arrives (updateUserLocation); it never nags about location the way a tap does.
 function autoRouteToSelected() {
   if (!currentDest || !lastRecs.length) { routeWantedAuto = false; return; }
-  if (userLat == null || userLon == null || locProblem === 'denied') { routeWantedAuto = true; return; }
+  if (!routeOrigin()) { routeWantedAuto = true; return; }
   routeWantedAuto = false;
   const r = lastRecs[selectedRec] || lastRecs[0];
   routeTo(r.location.lat, r.location.lon);
@@ -4009,15 +4040,71 @@ function parkingWeight(z) {
   return z <= 13 ? 1.6 : z <= 14 ? 2 : z <= 15 ? 2.5 : z <= 16 ? 3 : z <= 17 ? 3.5 : 4.5;
 }
 
+// Paid curbside streets are dark blue (lots stay the lighter blue); free streets keep their green.
+const SEG_COLORS = { paid: '#2b46c9' };
 function parkingStyle(feature) {
-  const color = feature.properties.color || '#7f8c8d';
+  const pt = feature.properties.parking_type;
+  const color = SEG_COLORS[pt] || feature.properties.color || '#7f8c8d';
   if (feature.geometry.type.includes('Polygon')) {
     return { color, weight: 1.5, opacity: 0.75, fill: true, fillColor: color, fillOpacity: 0.1, lineJoin: 'round',
              interactive: isAdminMode };      // outline only; the badge is the tap target
   }
   const w = isAdminMode ? Math.max(5, parkingWeight(map.getZoom())) : parkingWeight(map.getZoom());
-  return { color, weight: w, opacity: 0.8, fill: false, lineCap: 'round', lineJoin: 'round', interactive: true };
+  return { color, weight: w, opacity: 0.85, fill: false, lineCap: 'round', lineJoin: 'round', interactive: true,
+           dramSign: (pt === 'paid' || pt === 'free') ? pt : null };
 }
+
+// ---- The small dram signs on parking streets (like Yandex's, without the box) ---------------------------------------
+// Drawn straight onto the parking canvas while each street is drawn: no DOM markers, nothing to load, nothing extra on
+// pan. Only from zoom 16 (zoomed out they would be clutter), only on streets long enough on screen, and never two
+// close together.
+const DRAM_MIN_ZOOM = 16;
+(function () {
+  const origDraw = L.Canvas.prototype._draw;
+  const origPoly = L.Canvas.prototype._updatePoly;
+  L.Canvas.include({
+    _draw() { this._dramCells = new Set(); return origDraw.apply(this, arguments); },
+    _updatePoly(layer, closed) {
+      origPoly.call(this, layer, closed);
+      const kind = layer.options.dramSign;
+      if (!kind || !this._drawing || !this._map || this._map.getZoom() < DRAM_MIN_ZOOM) return;
+      const parts = layer._parts;
+      if (!parts || !parts.length) return;
+      // the middle of the longest visible piece
+      let best = null, bestLen = 0;
+      for (const pts of parts) {
+        let len = 0;
+        for (let i = 1; i < pts.length; i++) len += pts[i].distanceTo(pts[i - 1]);
+        if (len > bestLen) { bestLen = len; best = pts; }
+      }
+      if (!best || bestLen < 70) return;
+      let half = bestLen / 2, x = best[0].x, y = best[0].y;
+      for (let i = 1; i < best.length; i++) {
+        const d = best[i].distanceTo(best[i - 1]);
+        if (d >= half) { const f = d ? half / d : 0; x = best[i - 1].x + (best[i].x - best[i - 1].x) * f; y = best[i - 1].y + (best[i].y - best[i - 1].y) * f; break; }
+        half -= d;
+      }
+      const cell = `${Math.round(x / 56)}:${Math.round(y / 40)}`;
+      if (this._dramCells && this._dramCells.has(cell)) return;
+      if (this._dramCells) this._dramCells.add(cell);
+      const ctx = this._ctx;
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.setLineDash([]);
+      ctx.font = '700 11px Inter, -apple-system, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(20,21,26,.9)';                // a thin dark halo instead of a box
+      ctx.fillStyle = kind === 'paid' ? '#b9c6ff' : '#9ff0c4';
+      const label = kind === 'paid' ? '֏' : '0 ֏';
+      ctx.strokeText(label, x, y);
+      ctx.fillText(label, x, y);
+      ctx.restore();
+    }
+  });
+})();
 
 // The "P" badge on a lot, drawn on the canvas (a DOM marker per lot made zooming janky).
 L.LotBadge = L.CircleMarker.extend({
@@ -4361,6 +4448,13 @@ const CATEGORIES = [
 const LEVEL_WORD = { easy: 'Easy', moderate: 'Busy', tough: 'Hard' };
 
 // ---- Screens ---------------------------------------------------------------------------------------------------
+// Pin-dropping mode: entered with the map button (or the ?a=map link); left by searching or picking a place.
+let pinMode = false;
+function enterPinMode(opts) {
+  pinMode = true;
+  enterMapMode(opts);
+}
+
 function enterMapMode(opts) {
   opts = opts || {};
   if (appScreen === 'map') return;
@@ -4375,6 +4469,7 @@ function enterMapMode(opts) {
 }
 
 function showLanding() {
+  pinMode = false;
   if (appScreen === 'landing') return;
   closeNavSheet();
   clearRoute();
@@ -4752,24 +4847,36 @@ function chooseRec(i) {
   routeTo(r.location.lat, r.location.lon);
 }
 
+// Where the drive starts: your parked car when one is remembered (you will walk to it, then drive), unless you are
+// already driving or standing next to it; otherwise where you are.
+function routeOrigin() {
+  const driving = movingNow() || (pendingTrip && !pendingTrip.arrived);
+  if (myCar && !driving && (userLat == null || haversineMeters(userLat, userLon, myCar.lat, myCar.lon) > 60)) {
+    return { lat: myCar.lat, lon: myCar.lon, car: true };
+  }
+  if (userLat != null && userLon != null && locProblem !== 'denied') return { lat: userLat, lon: userLon, car: false };
+  return null;
+}
+
 function routeTo(lat, lon) {
   const seq = ++routeSeq;
   if (routeAbort) routeAbort.abort();
-  if (userLat == null || userLon == null || locProblem === 'denied') {
+  const o = routeOrigin();
+  if (!o) {
     clearRoute();
     if (!routeTo._told) { routeTo._told = true; showSnack('Turn on location to preview the route. “Let’s go” still works.', 4200); }
     return;
   }
-  if (haversineMeters(userLat, userLon, lat, lon) > 120000) { clearRoute(); return; }
+  if (haversineMeters(o.lat, o.lon, lat, lon) > 120000) { clearRoute(); return; }
   routeAbort = new AbortController();
-  fetch(`/api/route?from=${userLat.toFixed(6)},${userLon.toFixed(6)}&to=${lat.toFixed(6)},${lon.toFixed(6)}`, { signal: routeAbort.signal })
+  fetch(`/api/route?from=${o.lat.toFixed(6)},${o.lon.toFixed(6)}&to=${lat.toFixed(6)},${lon.toFixed(6)}`, { signal: routeAbort.signal })
     .then(r => { if (!r.ok) throw new Error('route ' + r.status); return r.json(); })
     .catch((err) => {
       if (err && err.name === 'AbortError') throw err;
-      const d = haversineMeters(userLat, userLon, lat, lon);
-      return { coords: [[userLat, userLon], [lat, lon]], distance_m: Math.round(d * 1.3), duration_s: Math.round(d * 1.3 / 6.9), source: 'straight' };
+      const d = haversineMeters(o.lat, o.lon, lat, lon);
+      return { coords: [[o.lat, o.lon], [lat, lon]], distance_m: Math.round(d * 1.3), duration_s: Math.round(d * 1.3 / 6.9), source: 'straight' };
     })
-    .then(data => { if (seq === routeSeq && currentDest) showRoute(data, lat, lon); })
+    .then(data => { if (seq === routeSeq && currentDest) { data.origin = o; showRoute(data, lat, lon); } })
     .catch(() => {});
 }
 
@@ -4777,18 +4884,19 @@ function clock(date) { return date.toLocaleTimeString([], { hour: '2-digit', min
 
 function showRoute(data, lat, lon) {
   clearRoute(true);
-  const coords = (data.coords && data.coords.length >= 2) ? data.coords : [[userLat, userLon], [lat, lon]];
+  const o = data.origin || routeOrigin() || { lat: userLat, lon: userLon, car: false };
+  const coords = (data.coords && data.coords.length >= 2) ? data.coords : [[o.lat, o.lon], [lat, lon]];
   Route.layer = new RouteLayer(coords, data.source === 'straight').addTo(map);
   Route.bounds = L.latLngBounds(coords.map(c => L.latLng(c[0], c[1])));
   Route.active = true;
   map.getContainer().classList.add('route-on');          // the destination's name card steps aside so it never covers the route
   Route.data = { free_flow_s: data.traffic ? data.traffic.free_flow_s : null, duration_s: data.duration_s, distance_m: data.distance_m,
-                 to: [lat, lon], source: data.source };
+                 to: [lat, lon], source: data.source, origin: o };
   updateLiveEtaBtn();
   const mins = Math.max(1, Math.round((data.duration_s || 0) / 60));
   const eta = clock(new Date(Date.now() + (data.duration_s || 0) * 1000));
   Route.bubble = L.marker([lat, lon], {
-    icon: L.divIcon({ className: 'route-bubble-wrap', html: `<div class="route-bubble"><b>${data.source === 'straight' ? '~' : '≈'}${mins} min</b><span>arrive ${eta}${data.traffic && /heavy/.test(data.traffic.level) ? ' · busy roads' : ''}</span></div>`, iconSize: [0, 0], iconAnchor: [0, 0] }),
+    icon: L.divIcon({ className: 'route-bubble-wrap', html: `<div class="route-bubble"><b>${data.source === 'straight' ? '~' : '≈'}${mins} min</b><span>${o.car ? 'from your car · ' : ''}arrive ${eta}</span><span class="rb-src">${data.traffic && data.traffic.source === 'yandex' ? 'Yandex live traffic' : 'estimate'}</span></div>`, iconSize: [0, 0], iconAnchor: [0, 0] }),
     interactive: false, zIndexOffset: 1200, keyboard: false
   }).addTo(map);
   if (data.source === 'osrm' && !Route.attr) { map.attributionControl.addAttribution('Route: OSRM'); Route.attr = true; }
@@ -4958,10 +5066,14 @@ function availableNavApps() {
   return list.sort((a, b) => (b.key === last) - (a.key === last));
 }
 
+let navMode = 'drive';         // 'drive': to the chosen parking spot · 'walk': back to your parked car
+
 function startNav() {
   if (!currentDest || !lastRecs.length) return;
   const r = lastRecs[selectedRec] || lastRecs[0];
+  navMode = 'drive';
   navSpot = { lat: r.location.lat, lon: r.location.lon, name: r.name };
+  $id('nav-title').textContent = 'Navigate with';
   $id('nav-sub').textContent = `Parking: ${r.name}`;
   const last = lsGet('parkaway.navApp', '');
   $id('nav-apps').innerHTML = availableNavApps().map(a => `
@@ -4994,7 +5106,9 @@ function openExternalUrl(url, isScheme) {
 function launchNav(key) {
   const app = NAV_APPS.find(a => a.key === key);
   if (!app || !navSpot) return;
-  const from = (userLat != null && userLon != null && locProblem !== 'denied') ? { lat: userLat, lon: userLon } : null;
+  if (navMode === 'walk') { launchWalk(app); return; }
+  const o = (Route.data && Route.data.origin) || routeOrigin();
+  const from = o ? { lat: o.lat, lon: o.lon } : null;          // from your car when that is where the drive starts
   lsSet('parkaway.navApp', key);
   gaEvent('nav_launch', { app: key });
   startHandoff(navSpot);                            // tell the server the drive has begun, before leaving
@@ -5040,7 +5154,7 @@ function initNav() {
   const action = new URLSearchParams(location.search).get('a');
   if (action) {
     try { history.replaceState(null, '', location.pathname); } catch (e) {}
-    if (action === 'map') enterMapMode({ instant: true, quiet: true });
+    if (action === 'map') enterPinMode({ instant: true, quiet: true });
     else if (action === 'search') openSearchPage();
     else if (action === 'traffic') openTraffic();
   }
@@ -5288,14 +5402,15 @@ function toggleYandexTraffic() {
 // available for free: Yandex's terms only allow its routing and traffic numbers on a Yandex map, so they live there).
 function openLiveEta() {
   const r = lastRecs[selectedRec];
-  if (!r || userLat == null || userLon == null) return;
+  const o = (Route.data && Route.data.origin) || routeOrigin();
+  if (!r || !o) return;
   gaEvent('live_eta_opened', {});
-  openYandexTraffic({ rf: `${userLat.toFixed(6)},${userLon.toFixed(6)}`, rt: `${r.location.lat.toFixed(6)},${r.location.lon.toFixed(6)}`, rn: r.name || '' });
+  openYandexTraffic({ rf: `${o.lat.toFixed(6)},${o.lon.toFixed(6)}`, rt: `${r.location.lat.toFixed(6)},${r.location.lon.toFixed(6)}`, rn: r.name || '' });
 }
 
 function updateLiveEtaBtn() {
   const b = $id('live-eta-btn');
-  if (b) b.classList.toggle('hidden', !(document.getElementById('ytraffic') && Route.active && userLat != null));
+  if (b) b.classList.toggle('hidden', !(document.getElementById('ytraffic') && Route.active && Route.data && Route.data.origin));
 }
 
 function openYandexTraffic(route) {

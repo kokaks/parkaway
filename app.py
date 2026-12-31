@@ -4920,14 +4920,12 @@ def api_route():
         return jsonify({"error": "Too many requests"}), 429
 
     key = (round(flat, 4), round(flon, 4), round(tlat, 4), round(tlon, 4))
+    # Yandex's live-traffic time (when a Router API key is set) is asked for at the same moment as the road geometry,
+    # so it adds no waiting
+    ya_future = _search_pool().submit(yandex_route_time, flat, flon, tlat, tlon) if _provider_keys().get("yandex") else None
     hit = _ROUTE_CACHE.get(key)
     if hit and time.time() - hit[0] < 600:                 # the road geometry; traffic is applied fresh every time
-        out = dict(hit[1])
-        try:
-            out["duration_s"], out["traffic"] = route_traffic_adjust(out["coords"], out["duration_s"])
-        except Exception:
-            pass
-        return jsonify(out)
+        return jsonify(_route_with_time(dict(hit[1]), ya_future))
 
     base = os.environ.get("OSRM_URL", "https://router.project-osrm.org").strip().rstrip("/")
     url = (f"{base}/route/v1/driving/{flon:.6f},{flat:.6f};{tlon:.6f},{tlat:.6f}"
@@ -4957,12 +4955,74 @@ def api_route():
         if len(_ROUTE_CACHE) > 500:
             _ROUTE_CACHE.clear()
         _ROUTE_CACHE[key] = (time.time(), out)
-    out = dict(out)
+    return jsonify(_route_with_time(dict(out), ya_future))
+
+
+# ---- drive time from Yandex (live traffic) ---------------------------------------------------------------------
+# With YANDEX_ROUTING_API_KEY set (Yandex's Router API: a paid licence; its free JavaScript key does NOT allow using
+# Yandex's times outside a Yandex map), the time shown is Yandex's own time with live traffic, and nothing else.
+# Without it, the app's estimate is used and the app labels it as an estimate.
+_YA_ETA_CACHE: dict = {}
+
+
+def yandex_route_time(flat, flon, tlat, tlon):
+    """-> {"with_traffic_s", "free_s", "distance_m"} from the Yandex Router API, or None."""
+    key = _provider_keys().get("yandex")
+    if not key:
+        return None
+    ck = (round(flat, 4), round(flon, 4), round(tlat, 4), round(tlon, 4))
+    hit = _YA_ETA_CACHE.get(ck)
+    if hit and time.time() - hit[0] < 90:                  # live traffic changes; 90 s is fresh enough
+        return hit[1]
+    if not _budget_take("yandex"):
+        print("[route] Yandex daily budget used up: showing the estimate")
+        return None
+    waypoints = urllib.parse.quote(f"{flat},{flon}|{tlat},{tlon}", safe=",|")
+    url = (f"https://api.routing.yandex.net/v2/route?waypoints={waypoints}&mode=driving"
+           f"&apikey={urllib.parse.quote(key)}")
+    try:
+        data = _http_json(url, timeout=3.5)
+    except Exception as exc:
+        print(f"[route] Yandex time unavailable ({_redact(exc)})")
+        return None
+    t_free = t_tr = dist = 0.0
+    for leg in ((data.get("route") or {}).get("legs")) or []:
+        w = leg.get("weight") or {}
+        tf = (w.get("time") or {}).get("value")
+        tt = (w.get("time_with_traffic") or {}).get("value", tf)
+        if tf:
+            t_free += float(tf)
+            t_tr += float(tt if tt is not None else tf)
+        dist += float((w.get("distance") or {}).get("value") or 0)
+    if t_tr <= 0:
+        return None
+    res = {"with_traffic_s": t_tr, "free_s": t_free, "distance_m": dist}
+    if len(_YA_ETA_CACHE) > 400:
+        _YA_ETA_CACHE.clear()
+    _YA_ETA_CACHE[ck] = (time.time(), res)
+    return res
+
+
+def _route_with_time(out, ya_future):
+    ya = None
+    if ya_future is not None:
+        try:
+            ya = ya_future.result(timeout=3.8)
+        except Exception:
+            ya = None
+    if ya:
+        ratio = ya["with_traffic_s"] / max(1.0, ya["free_s"] or ya["with_traffic_s"])
+        cong = max(0.0, min(100.0, (ratio - 1.0) * 100.0))
+        out["duration_s"] = int(round(ya["with_traffic_s"]))
+        out["traffic"] = {"source": "yandex", "free_flow_s": int(ya["free_s"] or 0), "congestion": round(cong, 1),
+                          "level": "light" if cong < 25 else ("moderate" if cong < 50 else ("heavy" if cong < 75 else "very heavy"))}
+        return out
     try:
         out["duration_s"], out["traffic"] = route_traffic_adjust(out["coords"], out["duration_s"])
+        out["traffic"]["source"] = "estimate"
     except Exception as exc:                                # never lose the route over the estimate
         print(f"[route] traffic adjustment skipped ({_redact(exc)})")
-    return jsonify(out)
+    return out
 
 
 if __name__ == "__main__":
@@ -4978,4 +5038,3 @@ if __name__ == "__main__":
     host = "0.0.0.0" if os.environ.get("PORT") or os.environ.get("RENDER") else "127.0.0.1"
     print(f"[server] Starting Yerevan Smart Parking Recommender server on {host}:{port} (debug={debug_mode})")
     app.run(host=host, port=port, debug=debug_mode)
-  
